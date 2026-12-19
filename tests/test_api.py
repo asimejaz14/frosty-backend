@@ -140,9 +140,11 @@ async def test_settings(client, auth):
     await client.patch("/settings", headers=auth, json={"dayStartHour": 4})
 
 
-async def _menu(client, auth, category, name, price, available=True):
-    r = await client.post("/menu/items", headers=auth,
-                          json={"categoryId": category, "name": name, "basePrice": price, "available": available})
+async def _menu(client, auth, category, name, price, available=True, tier=None):
+    body = {"categoryId": category, "name": name, "basePrice": price, "available": available}
+    if tier:
+        body["shishaTier"] = tier
+    r = await client.post("/menu/items", headers=auth, json=body)
     assert r.status_code == 201, r.text
     return r.json()
 
@@ -155,14 +157,15 @@ def menu_ids():
 async def test_menu(client, auth, menu_ids):
     cats = (await client.get("/menu/categories", headers=auth)).json()
     assert [c["id"] for c in cats] == ["food", "beverage", "shisha"]
-    for key, cat, name, price in [
-        ("burger", "food", "Smash Beef Burger", 1250),
-        ("tea", "beverage", "Peach Iced Tea", 420),
-        ("mint", "shisha", "Mint", 1800),
-        ("paan", "shisha", "Paan", 2000),
-        ("kiwi", "shisha", "Kiwi", 2200),
+    assert cats[2]["name"] == "Shisha"
+    for key, cat, name, price, tier in [
+        ("burger", "food", "Smash Beef Burger", 1250, None),
+        ("tea", "beverage", "Peach Iced Tea", 420, None),
+        ("mint", "shisha", "Mint", 0, "normal"),
+        ("paan", "shisha", "Paan", 0, "normal"),
+        ("kiwi", "shisha", "Kiwi", 0, "premium"),
     ]:
-        menu_ids[key] = (await _menu(client, auth, cat, name, price))["id"]
+        menu_ids[key] = (await _menu(client, auth, cat, name, price, tier=tier))["id"]
     menu_ids["off"] = (await _menu(client, auth, "food", "Sold Out Wrap", 900, available=False))["id"]
 
     r = await client.post("/menu/items", headers=auth, json={"categoryId": "food", "name": "X", "basePrice": 0, "available": True})
@@ -221,7 +224,7 @@ async def test_order_lifecycle(client, auth, menu_ids):
     r = await add({"kind": "menu", "menuItemId": menu_ids["off"], "quantity": 1})
     assert r.status_code == 422 and r.json()["message"] == "Sold Out Wrap is marked unavailable"
 
-    # Shisha: order-independent, highest flavor price, consolidates at same price.
+    # Shisha: order-independent, priced by type (Normal = 2000), consolidates at same price.
     o = (await add({"kind": "shisha", "flavorIds": [menu_ids["paan"], menu_ids["mint"]], "quantity": 1, "unitPrice": 2000})).json()
     o = (await add({"kind": "shisha", "flavorIds": [menu_ids["mint"], menu_ids["paan"], menu_ids["mint"]], "quantity": 1, "unitPrice": 2000})).json()
     sh = [i for i in o["items"] if i["kind"] == "shisha"]
@@ -278,8 +281,8 @@ async def test_order_lifecycle(client, auth, menu_ids):
     assert removed["prev"] == "1 × Peach Iced Tea" and removed["details"] == "Changed mind"
     paid = next(e for e in trail["items"] if e["type"] == "payment.recorded")
     assert paid["next"] == "7000" and paid["details"] == "Cash, received 8000"
-    first_shisha = next(e for e in reversed(trail["items"]) if e["type"] == "item.added" and "Shisha" in e["next"])
-    assert first_shisha["next"] == "1 × Shisha: Mint + Paan"
+    first_shisha = next(e for e in reversed(trail["items"]) if e["type"] == "item.added" and "shisha" in e["next"])
+    assert first_shisha["next"] == "1 × Normal shisha: Mint + Paan"
 
 
 async def test_cancel_and_empty_checkout(client, auth):
@@ -396,3 +399,262 @@ async def test_errors_are_human(client, auth):
     assert r.status_code == 422 and r.json()["message"] and "fields" in r.json()
     r = await client.get("/orders/does-not-exist", headers=auth)
     assert r.status_code == 404 and r.json() == {"message": "Order not found", "code": "NOT_FOUND"}
+
+
+# ---------------------------------------------------------------- shisha types
+
+
+async def test_shisha_types(client, auth, menu_ids):
+    # 1. Normal then Premium, with prices.
+    tiers = (await client.get("/menu/shisha-tiers", headers=auth)).json()
+    assert [(t["id"], t["name"], t["price"]) for t in tiers] == [("normal", "Normal", 2000), ("premium", "Premium", 2400)]
+
+    # 3. A flavor needs a type; a bad type is rejected; basePrice is ignored.
+    for tier in (None, "gold"):
+        body = {"categoryId": "shisha", "name": "Grape", "basePrice": 0, "available": True}
+        if tier:
+            body["shishaTier"] = tier
+        r = await client.post("/menu/items", headers=auth, json=body)
+        assert r.status_code == 422 and r.json()["message"] == "Choose Normal or Premium for this flavor"
+    r = await client.patch(f"/menu/items/{menu_ids['kiwi']}", headers=auth, json={"shishaTier": None})
+    assert r.status_code == 422
+    peach = await _menu(client, auth, "shisha", "Peach", 5, tier="premium")
+    assert peach["shishaTier"] == "premium" and peach["basePrice"] == 2400
+    mango = await _menu(client, auth, "shisha", "Mango Ice", 0, tier="premium")
+    grape = await _menu(client, auth, "shisha", "Grape", 0, tier="premium", available=False)
+    burger = next(i for i in (await client.get("/menu/items", headers=auth)).json() if i["id"] == menu_ids["burger"])
+    assert burger["shishaTier"] is None
+    ev = (await client.get("/audit", headers=auth, params={"type": "menu.created", "search": "peach"})).json()["items"][0]
+    assert ev["next"] == "Premium flavor"
+    r = await client.patch(f"/menu/items/{peach['id']}", headers=auth, json={"basePrice": 99})
+    assert r.status_code == 200 and r.json()["basePrice"] == 2400
+
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "S1"})).json()
+    oid = o["id"]
+    add = lambda body: client.post(f"/orders/{oid}/items", headers=auth, json=body)  # noqa: E731
+    shishas = lambda o: [i for i in o["items"] if i["kind"] == "shisha"]  # noqa: E731
+
+    # 4. Two Normal flavors, no unitPrice: priced from the type.
+    o = (await add({"kind": "shisha", "flavorIds": [menu_ids["mint"], menu_ids["paan"]], "quantity": 1})).json()
+    [line] = shishas(o)
+    assert line["basePrice"] == line["unitPrice"] == 2000 and line["shishaTier"] == "normal"
+    assert line["name"] == "Mint + Paan"
+    # 5. Same flavors, reverse order: same line.
+    o = (await add({"kind": "shisha", "flavorIds": [menu_ids["paan"], menu_ids["mint"]], "quantity": 1})).json()
+    assert len(shishas(o)) == 1 and shishas(o)[0]["quantity"] == 2
+    # 6. Different price: new line plus a price_changed event.
+    o = (await add({"kind": "shisha", "flavorIds": [menu_ids["mint"], menu_ids["paan"]], "quantity": 1, "unitPrice": 1800})).json()
+    assert len(shishas(o)) == 2
+    trail = (await client.get("/audit", headers=auth, params={"orderId": oid, "limit": 100})).json()["items"]
+    changed = next(e for e in trail if e["type"] == "item.price_changed")
+    assert changed["prev"] == "2000" and changed["next"] == "1800" and changed["details"] == "Normal shisha: Mint + Paan"
+    # unitPrice 0 is allowed (complimentary).
+    o = (await add({"kind": "shisha", "flavorIds": [menu_ids["mint"]], "quantity": 1, "unitPrice": 0})).json()
+    assert any(i["unitPrice"] == 0 for i in shishas(o))
+
+    async def rejected(ids, message, **extra):
+        r = await add({"kind": "shisha", "flavorIds": ids, "quantity": 1, **extra})
+        assert r.status_code == 422 and r.json()["message"] == message, r.text
+
+    # 7. Mixed types.
+    await rejected([menu_ids["mint"], menu_ids["kiwi"]], "All flavors in one shisha must be the same type: all Normal or all Premium")
+    # 8. Four flavors.
+    many = [menu_ids["kiwi"], peach["id"], mango["id"], menu_ids["mint"]]
+    await rejected(many, "A shisha can have up to 3 flavors")
+    # 9. Unavailable.
+    await rejected([grape["id"]], "Grape is marked unavailable")
+    await rejected([], "Choose at least one valid flavor")
+    await rejected([menu_ids["burger"]], "Choose at least one valid flavor")
+    await rejected([menu_ids["kiwi"]], "Price cannot be negative", unitPrice=-5)
+    # 10. Duplicate ids count once.
+    o = (await add({"kind": "shisha", "flavorIds": [menu_ids["kiwi"], menu_ids["kiwi"]], "quantity": 1})).json()
+    kiwi = next(i for i in shishas(o) if i["name"] == "Kiwi")
+    assert len(kiwi["flavors"]) == 1 and kiwi["shishaTier"] == "premium" and kiwi["unitPrice"] == 2400
+    # Three Premium flavors are fine.
+    o = (await add({"kind": "shisha", "flavorIds": many[:3], "quantity": 2})).json()
+    assert any(i["name"] == "Kiwi + Mango Ice + Peach" and i["quantity"] == 2 for i in shishas(o))
+
+    # 2 + 11. Change Premium's price: flavors follow, existing lines keep theirs, audit written.
+    r = await client.patch("/menu/shisha-tiers/premium", headers=auth, json={"price": 2600})
+    assert r.status_code == 200 and r.json()["price"] == 2600
+    items = {i["id"]: i for i in (await client.get("/menu/items", headers=auth)).json()}
+    assert items[menu_ids["kiwi"]]["basePrice"] == items[peach["id"]]["basePrice"] == 2600
+    assert items[menu_ids["mint"]]["basePrice"] == 2000
+    o = (await client.get(f"/orders/{oid}", headers=auth)).json()
+    assert next(i for i in shishas(o) if i["name"] == "Kiwi")["unitPrice"] == 2400
+    ev = (await client.get("/audit", headers=auth, params={"type": "menu.updated", "limit": 1})).json()["items"][0]
+    assert (ev["entity"], ev["entityId"], ev["entityLabel"]) == ("shisha_tier", "premium", "Premium shisha")
+    assert ev["prev"] == "price: 2400" and ev["next"] == "price: 2600"
+    # No change: no event.
+    await client.patch("/menu/shisha-tiers/premium", headers=auth, json={"price": 2600})
+    again = (await client.get("/audit", headers=auth, params={"type": "menu.updated", "limit": 1})).json()["items"][0]
+    assert again["id"] == ev["id"]
+
+    for body, message in [({"price": 0}, "Price must be greater than zero"), ({"price": 10.5}, "Price must be greater than zero"),
+                          ({"name": "  "}, "Name is required")]:
+        r = await client.patch("/menu/shisha-tiers/premium", headers=auth, json=body)
+        assert r.status_code == 422 and r.json()["message"] == message
+    r = await client.patch("/menu/shisha-tiers/gold", headers=auth, json={"price": 10})
+    assert r.status_code == 404 and r.json()["message"] == "Shisha type not found"
+
+    # Removal names the type.
+    o = (await client.request("DELETE", f"/orders/{oid}/items/{kiwi['id']}", headers=auth, json={})).json()
+    trail = (await client.get("/audit", headers=auth, params={"orderId": oid, "type": "item.removed"})).json()["items"]
+    assert trail[0]["prev"] == "1 × Premium shisha: Kiwi"
+
+    # A flavor turned into food needs a price of its own and loses its type.
+    r = await client.patch(f"/menu/items/{grape['id']}", headers=auth, json={"categoryId": "food", "basePrice": 700})
+    assert r.json()["shishaTier"] is None and r.json()["basePrice"] == 700
+    r = await client.patch(f"/menu/items/{menu_ids['tea']}", headers=auth, json={"categoryId": "shisha"})
+    assert r.status_code == 422 and r.json()["message"] == "Choose Normal or Premium for this flavor"
+
+    await client.post(f"/orders/{oid}/cancel", headers=auth, json={})
+
+
+# ---------------------------------------------------------------- order details: PATCH / DELETE /orders/:id
+
+
+async def _trail(client, auth, oid, type_):
+    trail = (await client.get("/audit", headers=auth, params={"orderId": oid, "type": type_})).json()
+    return trail["items"]
+
+
+async def test_update_order_customer_and_table(client, auth):
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "7"})).json()
+    oid = o["id"]
+    patch = lambda body: client.patch(f"/orders/{oid}", headers=auth, json=body)  # noqa: E731
+
+    # 1. New customer on a table-only order.
+    r = await patch({"newCustomerName": "  Ali  "})
+    assert r.status_code == 200, r.text
+    o = r.json()
+    assert o["customerName"] == "Ali" and o["customerId"] and o["tableNumber"] == "7"
+    ev = await _trail(client, auth, oid, "order.updated")
+    assert len(ev) == 1 and ev[0]["prev"] == "Table 7" and ev[0]["next"] == "Ali, Table 7"
+    assert ev[0]["entity"] == "order" and ev[0]["entityLabel"] == f"#{o['number']}"
+    ali = o["customerId"]
+
+    # 2. Remove the table.
+    o = (await patch({"tableNumber": None})).json()
+    assert o["tableNumber"] is None and o["customerId"] == ali
+
+    # 3. Removing the customer too would leave neither: 422, nothing changes.
+    r = await patch({"customerId": None})
+    assert r.status_code == 422 and r.json()["message"] == "Enter a customer name or a table number"
+    assert (await client.get(f"/orders/{oid}", headers=auth)).json()["customerId"] == ali
+    r = await patch({"customerId": None, "tableNumber": "   "})
+    assert r.status_code == 422  # "" after trimming removes the table
+
+    # Existing customer, unknown customer, back to a table only.
+    c = (await client.post("/customers", headers=auth, json={"name": "Sana Tariq"})).json()
+    o = (await patch({"customerId": c["id"], "tableNumber": "9"})).json()
+    assert o["customerName"] == "Sana Tariq" and o["tableNumber"] == "9"
+    r = await patch({"customerId": "cus_missing"})
+    assert r.status_code == 404 and r.json()["message"] == "Selected customer no longer exists"
+    o = (await patch({"customerId": None})).json()
+    assert o["customerId"] is None and o["customerName"] is None and o["tableNumber"] == "9"
+    ev = await _trail(client, auth, oid, "order.updated")
+    assert [(e["prev"], e["next"]) for e in reversed(ev)] == [
+        ("Table 7", "Ali, Table 7"),
+        ("Ali, Table 7", "Ali"),
+        ("Ali", "Sana Tariq, Table 9"),
+        ("Sana Tariq, Table 9", "Table 9"),
+    ]
+
+    # 6. No change: 200, no event.
+    r = await patch({"tableNumber": "9"})
+    assert r.status_code == 200 and r.json()["tableNumber"] == "9"
+    r = await patch({})
+    assert r.status_code == 200
+    assert len(await _trail(client, auth, oid, "order.updated")) == 4
+
+    # Search text follows the change.
+    found = (await client.get("/orders", headers=auth, params={"search": "t9", "status": "running"})).json()
+    assert oid in [x["id"] for x in found]
+
+
+async def test_update_order_rules(client, auth, menu_ids):
+    # 4. A new customer in the same call makes removing the table fine.
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "4"})).json()
+    r = await client.patch(f"/orders/{o['id']}", headers=auth, json={"newCustomerName": "X", "tableNumber": None})
+    assert r.status_code == 200 and r.json()["customerName"] == "X" and r.json()["tableNumber"] is None
+    # newCustomerName wins over customerId.
+    c = (await client.post("/customers", headers=auth, json={"name": "Ignored Person"})).json()
+    r = await client.patch(f"/orders/{o['id']}", headers=auth, json={"customerId": c["id"], "newCustomerName": "Y"})
+    assert r.json()["customerName"] == "Y" and r.json()["customerId"] != c["id"]
+
+    # A rejected call creates no customer.
+    o2 = (await client.post("/orders", headers=auth, json={"tableNumber": "5"})).json()
+    before = len((await client.get("/customers", headers=auth, params={"search": "Ghost Guest"})).json())
+    await client.post(f"/orders/{o2['id']}/items", headers=auth,
+                      json={"kind": "menu", "menuItemId": menu_ids["tea"], "quantity": 1})
+    await client.post(f"/orders/{o2['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 420})
+    # 5. Completed order: 409.
+    r = await client.patch(f"/orders/{o2['id']}", headers=auth, json={"newCustomerName": "Ghost Guest"})
+    assert r.status_code == 409
+    assert r.json()["message"] == f"Order #{o2['number']} is completed and can no longer change"
+    assert len((await client.get("/customers", headers=auth, params={"search": "Ghost Guest"})).json()) == before
+    r = await client.patch("/orders/ord_missing", headers=auth, json={"tableNumber": "1"})
+    assert r.status_code == 404 and r.json()["message"] == "Order not found"
+
+
+async def test_discard_empty_order(client, auth, menu_ids):
+    today = (await client.post("/orders", headers=auth, json={"tableNumber": "30"})).json()["businessDate"]
+    dash = lambda: client.get("/reports/dashboard", headers=auth, params={"businessDate": today})  # noqa: E731
+    running_before = (await dash()).json()["totals"]["running"]
+    orders_before = (await dash()).json()["totals"]["orders"]
+
+    # 7. Empty running order: 204 and gone everywhere.
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "31"})).json()
+    oid = o["id"]
+    assert (await dash()).json()["totals"]["running"] == running_before + 1
+    r = await client.delete(f"/orders/{oid}", headers=auth)
+    assert r.status_code == 204 and r.content == b""
+    assert (await client.get(f"/orders/{oid}", headers=auth)).status_code == 404
+    assert oid not in [x["id"] for x in (await client.get("/orders", headers=auth)).json()]
+    d = (await dash()).json()
+    assert d["totals"]["running"] == running_before and d["totals"]["orders"] == orders_before
+    assert oid not in [x["id"] for x in d["runningOrders"]]
+    closing = (await client.get("/reports/closing", headers=auth, params={"businessDate": today})).json()
+    assert oid not in [x["id"] for x in closing["runningOrders"]]
+    ev = await _trail(client, auth, oid, "order.discarded")
+    assert len(ev) == 1 and ev[0]["entityId"] == oid and ev[0]["entityLabel"] == f"#{o['number']}"
+    assert ev[0]["prev"] is None and ev[0]["next"] is None and ev[0]["details"] is None
+    assert len(await _trail(client, auth, oid, "order.created")) == 1  # earlier events stay
+    # A discarded order is gone for every other call too.
+    assert (await client.delete(f"/orders/{oid}", headers=auth)).status_code == 404
+    assert (await client.patch(f"/orders/{oid}", headers=auth, json={"tableNumber": "1"})).status_code == 404
+    r = await client.post(f"/orders/{oid}/items", headers=auth,
+                          json={"kind": "menu", "menuItemId": menu_ids["tea"], "quantity": 1})
+    assert r.status_code == 404
+    assert (await client.post(f"/orders/{oid}/cancel", headers=auth, json={})).status_code == 404
+    # Its number is not reused.
+    nxt = (await client.post("/orders", headers=auth, json={"tableNumber": "32"})).json()
+    assert nxt["number"] > o["number"]
+
+    # 8. With an item: 409.
+    add = {"kind": "menu", "menuItemId": menu_ids["tea"], "quantity": 1}
+    o = (await client.post(f"/orders/{nxt['id']}/items", headers=auth, json=add)).json()
+    r = await client.delete(f"/orders/{nxt['id']}", headers=auth)
+    assert r.status_code == 409
+    assert r.json()["message"] == "Only an order with no items can be discarded. Cancel it instead"
+
+    # 9. Add, remove, then discard: 204.
+    line = o["items"][0]["id"]
+    await client.delete(f"/orders/{nxt['id']}/items/{line}", headers=auth)
+    assert (await client.delete(f"/orders/{nxt['id']}", headers=auth)).status_code == 204
+
+    # 10. Cancelled or completed: 409.
+    c = (await client.post("/orders", headers=auth, json={"tableNumber": "33"})).json()
+    await client.post(f"/orders/{c['id']}/cancel", headers=auth, json={})
+    r = await client.delete(f"/orders/{c['id']}", headers=auth)
+    assert r.status_code == 409 and r.json()["message"] == f"Order #{c['number']} is cancelled and can no longer change"
+    done = (await client.post("/orders", headers=auth, json={"tableNumber": "34"})).json()
+    await client.post(f"/orders/{done['id']}/items", headers=auth, json=add)
+    await client.post(f"/orders/{done['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 420})
+    assert (await client.delete(f"/orders/{done['id']}", headers=auth)).status_code == 409
+    assert (await client.delete("/orders/ord_missing", headers=auth)).status_code == 404
+
+    # Both new types are accepted by the audit filters.
+    r = await client.get("/audit", headers=auth, params={"types": "order.updated,order.discarded"})
+    assert r.status_code == 200 and {e["type"] for e in r.json()["items"]} == {"order.updated", "order.discarded"}

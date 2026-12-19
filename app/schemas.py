@@ -81,7 +81,8 @@ class MenuItemCreateIn(In):
     categoryId: Category
     name: str = Field(max_length=120)
     description: str | None = Field(default=None, max_length=500)
-    basePrice: int
+    basePrice: int | None = None  # ignored for shisha flavors (their type sets the price)
+    shishaTier: str | None = Field(default=None, max_length=20)  # required for shisha flavors
     available: StrictBool = True
     imageUrl: str | None = None
 
@@ -93,10 +94,16 @@ class MenuItemUpdateIn(In):
     name: str | None = Field(default=None, max_length=120)
     description: str | None = Field(default=None, max_length=500)
     basePrice: int | None = None
+    shishaTier: str | None = Field(default=None, max_length=20)
     available: StrictBool | None = None
     imageUrl: str | None = None
 
     _url = field_validator("imageUrl")(_check_url)
+
+
+class ShishaTierUpdateIn(In):
+    name: str | None = Field(default=None, max_length=60)
+    price: int | float | None = None  # checked in the router for a whole number above 0
 
 
 # ---------------------------------------------------------------- customers
@@ -115,6 +122,14 @@ class OrderCreateIn(In):
     tableNumber: str | None = Field(default=None, max_length=20)
 
 
+class OrderUpdateIn(In):
+    """Every field is optional; a field left out keeps its value (see model_fields_set)."""
+
+    customerId: str | None = Field(default=None, max_length=64)
+    newCustomerName: str | None = Field(default=None, max_length=120)
+    tableNumber: str | None = Field(default=None, max_length=20)
+
+
 class AddMenuItemIn(In):
     kind: Literal["menu"]
     menuItemId: str = Field(max_length=64)
@@ -125,9 +140,11 @@ class AddMenuItemIn(In):
 
 class AddShishaIn(In):
     kind: Literal["shisha"]
-    flavorIds: list[Annotated[str, Field(max_length=64)]] = Field(min_length=1, max_length=10)
+    # Limits (1 to 3 distinct flavors, price >= 0) are checked in the router,
+    # in the order the API documents.
+    flavorIds: list[Annotated[str, Field(max_length=64)]] = Field(max_length=20)
     quantity: int = Field(ge=1, le=1000)
-    unitPrice: Money
+    unitPrice: Annotated[int, Field(le=100_000_000)] | None = None  # defaults to the type's price
     notes: str | None = Field(default=None, max_length=300)
 
 

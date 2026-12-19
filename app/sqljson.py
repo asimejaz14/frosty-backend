@@ -16,11 +16,17 @@ SETTINGS = """json_build_object(
     'businessName', st.business_name, 'timezone', st.timezone,
     'dayStartHour', st.day_start_hour, 'currency', st.currency)"""
 
-# alias m
+# alias m. A shisha flavor's basePrice is its type's current price (derived,
+# never stored per flavor).
 MENU_ITEM = """json_build_object(
     'id', m.id, 'categoryId', m.category_id, 'name', m.name, 'description', m.description,
-    'basePrice', m.base_price, 'available', m.available, 'imageUrl', m.image_url,
+    'basePrice', coalesce((SELECT t.price FROM shisha_tiers t WHERE t.id = m.shisha_tier), m.base_price),
+    'shishaTier', m.shisha_tier, 'available', m.available, 'imageUrl', m.image_url,
     'createdAt', iso(m.created_at), 'updatedAt', iso(m.updated_at))"""
+
+# alias t
+SHISHA_TIER = """json_build_object(
+    'id', t.id, 'name', t.name, 'price', t.price, 'updatedAt', iso(t.updated_at))"""
 
 # alias c
 CUSTOMER = """json_build_object(
@@ -50,7 +56,7 @@ ORDER = """json_build_object(
             'id', i.id, 'orderId', i.order_id, 'kind', i.kind, 'category', i.category,
             'menuItemId', i.menu_item_id, 'name', i.name, 'basePrice', i.base_price,
             'unitPrice', i.unit_price, 'quantity', i.quantity, 'lineTotal', i.line_total,
-            'notes', i.notes, 'flavors', i.flavors, 'comboKey', i.combo_key,
+            'notes', i.notes, 'flavors', i.flavors, 'comboKey', i.combo_key, 'shishaTier', i.shisha_tier,
             'addedAt', iso(i.added_at)) ORDER BY i.added_at, i.id)
         FROM order_items i WHERE i.order_id = o.id AND i.removed_at IS NULL
     ), '[]'::json),

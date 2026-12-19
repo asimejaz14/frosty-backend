@@ -5,8 +5,8 @@ from ..deps import Conn, CurrentActor
 from ..errors import bad_request, not_found
 from ..ids import new_id
 from ..responses import RawJSON
-from ..schemas import MenuItemCreateIn, MenuItemUpdateIn
-from ..sqljson import MENU_ITEM, array
+from ..schemas import MenuItemCreateIn, MenuItemUpdateIn, ShishaTierUpdateIn
+from ..sqljson import MENU_ITEM, SHISHA_TIER, array
 from ..text import clean
 
 router = APIRouter(prefix="/menu", tags=["menu"])
@@ -17,6 +17,7 @@ _COLUMNS = {
     "name": "name",
     "description": "description",
     "basePrice": "base_price",
+    "shishaTier": "shisha_tier",
     "available": "available",
     "imageUrl": "image_url",
 }
@@ -25,6 +26,16 @@ _COLUMNS = {
 def _check_price(price: int) -> None:
     if price <= 0:
         raise bad_request("Price must be greater than zero", fields={"basePrice": "Must be greater than zero"})
+
+
+TIER_RULE = "Choose Normal or Premium for this flavor"
+SHISHA_TIERS = ("normal", "premium")
+
+
+def _check_tier(tier: str | None) -> str:
+    if tier not in SHISHA_TIERS:
+        raise bad_request(TIER_RULE, fields={"shishaTier": TIER_RULE})
+    return tier
 
 
 def _text(v) -> str:
@@ -44,6 +55,50 @@ async def categories(_: CurrentActor, conn: Conn):
     )
 
 
+@router.get("/shisha-tiers", summary="Shisha types (Normal, Premium) and their prices")
+async def list_tiers(_: CurrentActor, conn: Conn):
+    return RawJSON(await conn.fetchval(f"SELECT {array(SHISHA_TIER + ' ORDER BY t.position')} FROM shisha_tiers t"))
+
+
+@router.patch("/shisha-tiers/{tier_id}", summary="Rename a shisha type or change its price (new lines only)")
+async def update_tier(tier_id: str, body: ShishaTierUpdateIn, actor: CurrentActor, conn: Conn):
+    patch = body.model_dump(exclude_unset=True)
+    if "price" in patch:
+        price = patch["price"]
+        if price is None or isinstance(price, bool) or price != int(price) or price <= 0:
+            raise bad_request("Price must be greater than zero", fields={"price": "Must be a whole number above zero"})
+        patch["price"] = int(price)
+    if "name" in patch:
+        patch["name"] = clean(patch["name"])
+        if not patch["name"]:
+            raise bad_request("Name is required", fields={"name": "Required"})
+
+    async with conn.transaction():
+        cur = await conn.fetchrow("SELECT * FROM shisha_tiers WHERE id = $1 FOR UPDATE", tier_id)
+        if cur is None:
+            raise not_found("Shisha type not found")
+        changed = {k: v for k, v in patch.items() if cur[k] != v}
+        if not changed:
+            return RawJSON(await conn.fetchval(f"SELECT {SHISHA_TIER} FROM shisha_tiers t WHERE t.id = $1", tier_id))
+        sets = ", ".join(f"{k} = ${i}" for i, k in enumerate(changed, start=2))
+        doc = await conn.fetchval(
+            f"UPDATE shisha_tiers t SET {sets}, updated_at = now() WHERE id = $1 RETURNING {SHISHA_TIER}",
+            tier_id,
+            *changed.values(),
+        )
+        audit = AuditBatch.of(actor)
+        audit.add(
+            "menu.updated",
+            "shisha_tier",
+            tier_id,
+            f"{changed.get('name', cur['name'])} shisha",
+            prev=", ".join(f"{k}: {cur[k]}" for k in changed),
+            next=", ".join(f"{k}: {v}" for k, v in changed.items()),
+        )
+        await audit.flush(conn)
+    return RawJSON(doc)
+
+
 @router.get("/items", summary="All menu items, including unavailable ones")
 async def list_items(_: CurrentActor, conn: Conn):
     return RawJSON(
@@ -61,13 +116,19 @@ async def create_item(body: MenuItemCreateIn, actor: CurrentActor, conn: Conn):
     name = clean(body.name)
     if not name:
         raise bad_request("Name is required", fields={"name": "Required"})
-    _check_price(body.basePrice)
+    tier = None
+    if body.categoryId == "shisha":
+        tier = _check_tier(body.shishaTier)  # basePrice is ignored: the type sets the price
+    else:
+        _check_price(body.basePrice if body.basePrice is not None else 0)
     item_id = new_id("itm")
     async with conn.transaction():
-        doc = await conn.fetchval(
+        row = await conn.fetchrow(
             f"""
-            INSERT INTO menu_items AS m (id, category_id, name, description, base_price, available, image_url)
-            VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {MENU_ITEM}
+            INSERT INTO menu_items AS m (id, category_id, name, description, base_price, available, image_url,
+                                         shisha_tier)
+            VALUES ($1, $2, $3, $4, coalesce((SELECT price FROM shisha_tiers WHERE id = $8), $5), $6, $7, $8)
+            RETURNING {MENU_ITEM} AS doc, (SELECT name FROM shisha_tiers WHERE id = $8) AS tier_name
             """,
             item_id,
             body.categoryId,
@@ -76,9 +137,17 @@ async def create_item(body: MenuItemCreateIn, actor: CurrentActor, conn: Conn):
             body.basePrice,
             body.available,
             body.imageUrl,
+            tier,
         )
+        doc = row["doc"]
         audit = AuditBatch.of(actor)
-        audit.add("menu.created", "menu_item", item_id, name, next=str(body.basePrice))
+        audit.add(
+            "menu.created",
+            "menu_item",
+            item_id,
+            name,
+            next=f"{row['tier_name']} flavor" if tier else str(body.basePrice),
+        )
         await audit.flush(conn)
     return RawJSON(doc, status_code=201)
 
@@ -92,16 +161,35 @@ async def update_item(item_id: str, body: MenuItemUpdateIn, actor: CurrentActor,
             raise bad_request("Name is required", fields={"name": "Required"})
     if "description" in patch:
         patch["description"] = (patch["description"] or "").strip() or None
-    if patch.get("basePrice") is not None:
-        _check_price(patch["basePrice"])
-    for required in ("categoryId", "basePrice", "available"):
+    for required in ("categoryId", "available"):
         if required in patch and patch[required] is None:
             raise bad_request(f"{required} cannot be empty")
 
     async with conn.transaction():
-        cur = await conn.fetchrow("SELECT * FROM menu_items WHERE id = $1 FOR UPDATE", item_id)
+        cur = await conn.fetchrow(
+            """SELECT m.*, t.price AS tier_price FROM menu_items m
+               LEFT JOIN shisha_tiers t ON t.id = m.shisha_tier WHERE m.id = $1 FOR UPDATE OF m""",
+            item_id,
+        )
         if cur is None:
             raise not_found("Menu item not found")
+        if (patch.get("categoryId") or cur["category_id"]) == "shisha":
+            # Flavors: the type sets the price, so basePrice is ignored.
+            patch.pop("basePrice", None)
+            if "shishaTier" in patch:
+                _check_tier(patch["shishaTier"])
+            elif cur["shisha_tier"] is None:  # becoming a flavor
+                raise bad_request(TIER_RULE, fields={"shishaTier": TIER_RULE})
+        else:
+            patch.pop("shishaTier", None)
+            if cur["shisha_tier"] is not None:  # a flavor becoming food or a drink
+                patch["shishaTier"] = None
+                if patch.get("basePrice") is None:
+                    patch["basePrice"] = cur["tier_price"]
+            if "basePrice" in patch:
+                if patch["basePrice"] is None:
+                    raise bad_request("basePrice cannot be empty")
+                _check_price(patch["basePrice"])
         changed = {k: v for k, v in patch.items() if cur[_COLUMNS[k]] != v}
         if changed:
             sets = ", ".join(f"{_COLUMNS[k]} = ${i}" for i, k in enumerate(changed, start=2))

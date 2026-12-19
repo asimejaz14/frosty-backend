@@ -38,7 +38,7 @@ Also set `NEXT_PUBLIC_API_MODE=http`.
 
 - All paths below are relative to the base URL, which already ends in `/api/v1`.
 - CORS is open to **any origin**. Allowed methods: `GET, POST, PATCH, DELETE`. Allowed headers: `Authorization`, `Content-Type`, `Idempotency-Key`.
-- Health check (no auth): `GET /health` returns `{"status": "ok"}`.
+- Health check (no auth): `GET /health` returns `{"status": "ok"}`; `HEAD /health` returns 200 with no body (for uptime monitors).
 
 > **Render free plan:** the service sleeps after about 15 minutes idle, and the first request after that can take 30–60 seconds. Paid plans stay awake.
 
@@ -144,6 +144,7 @@ async function refreshTokens(): Promise<boolean> {
 
 ```ts
 type CategoryId = "food" | "beverage" | "shisha";
+type ShishaTierId = "normal" | "premium";
 type OrderStatus = "running" | "completed" | "cancelled";
 type PaymentStatus = "unpaid" | "paid";
 type PaymentMethod = "cash" | "online";
@@ -152,7 +153,7 @@ interface Staff {
   id: string;
   name: string;              // "Areeba Khan"
   initials: string;          // "AK"
-  username: string;          // lowercase, /^[a-z0-9._-]{3,32}$/
+  username: string;          // lowercase, /^[a-z0-9._@+-]{3,64}$/ (a plain name or an email address)
   active: boolean;
   createdAt: string;
   lastSignInAt: string | null;
@@ -176,12 +177,20 @@ interface Settings {
 
 interface MenuCategory { id: CategoryId; name: string; active: boolean }
 
+interface ShishaTier {
+  id: ShishaTierId;
+  name: string;              // "Normal", "Premium"
+  price: number;             // integer PKR, > 0: the price of one shisha of this type
+  updatedAt: string;
+}
+
 interface MenuItem {
   id: string;
   categoryId: CategoryId;
   name: string;
   description: string | null;
-  basePrice: number;
+  basePrice: number;         // shisha flavors: the current price of their type (read-only)
+  shishaTier: ShishaTierId | null;  // shisha flavors: "normal" or "premium"; food and drinks: null
   available: boolean;
   imageUrl: string | null;
   createdAt: string;
@@ -225,13 +234,14 @@ interface OrderItem {
   category: CategoryId;
   menuItemId: string | null;           // kind "menu"
   name: string;                        // snapshot; shisha: "Mint + Paan"
-  basePrice: number;                   // menu price when added (shisha: highest flavor price)
+  basePrice: number;                   // menu price when added (shisha: the type's price when added)
   unitPrice: number;                   // actual selling price
   quantity: number;
   lineTotal: number;                   // unitPrice * quantity
   notes: string | null;
   flavors: { id: string; flavorId: string; flavorName: string }[] | null;  // shisha only
   comboKey: string | null;             // shisha only
+  shishaTier: ShishaTierId | null;     // shisha: the type it was sold as (a snapshot); others: null
   addedAt: string;
 }
 
@@ -249,7 +259,7 @@ interface Payment {
 interface AuditEvent {
   id: string;                // "evt_123"
   type: AuditEventType;      // see 11
-  entity: "order" | "customer" | "menu_item" | "settings" | "staff";
+  entity: "order" | "customer" | "menu_item" | "shisha_tier" | "settings" | "staff";
   entityId: string;
   entityLabel: string;       // "#1042", a customer or staff name
   actorId: string;
@@ -337,7 +347,7 @@ Single role: any signed-in user can manage accounts.
 | POST | `/staff/:id/reset-password` | `{ password }` | **204** |
 
 - Names are trimmed and their whitespace collapsed. `initials` come from the first two words.
-- `username` is lowercased and must match `/^[a-z0-9._-]{3,32}$/`. A duplicate gives **409** `Username "saad" is already taken`.
+- `username` is lowercased and must match `/^[a-z0-9._@+-]{3,64}$/`: a plain name (`saad`) or an email address (`saad@frosty.com`). Otherwise **422** `Username needs 3 to 64 lowercase letters, numbers, dots, dashes, or an email address`. A duplicate gives **409** `Username "saad" is already taken`.
 - Passwords need at least 8 characters.
 - Deactivating your own account gives **409** `You cannot deactivate your own account`.
 - Deactivating someone, or resetting their password, signs out all of their sessions immediately.
@@ -364,13 +374,30 @@ Single role: any signed-in user can manage accounts.
 | --- | --- | --- | --- |
 | GET | `/menu/categories` | | `MenuCategory[]` (food, beverage, shisha) |
 | GET | `/menu/items` | | `MenuItem[]`: **all** items, including unavailable ones, by category then name |
-| POST | `/menu/items` | `{ categoryId, name, description?, basePrice, available, imageUrl? }` | **201** `MenuItem` |
+| POST | `/menu/items` | `{ categoryId, name, description?, basePrice, shishaTier?, available, imageUrl? }` | **201** `MenuItem` |
 | PATCH | `/menu/items/:id` | any subset of the create fields | `MenuItem` |
+| GET | `/menu/shisha-tiers` | | `ShishaTier[]`: Normal first, then Premium |
+| PATCH | `/menu/shisha-tiers/:id` | `{ name?, price? }` | `ShishaTier` |
 
-- `basePrice` > 0. `imageUrl` must be `http(s)://...`; send `null` to clear it.
+- `basePrice` > 0 for food and drinks. `imageUrl` must be `http(s)://...`; send `null` to clear it.
 - Toggle availability with `{ "available": false }`. Items are never deleted.
 - A price change affects **new** order lines only.
-- **Seeded menu:** the production database starts with the restaurant's printed menu (189 items). Items with several prices are separate items: `Chicken Karahi (Half)` / `(Full)`, `Pepper Steak (Chicken)` / `(Beef)`, `Margherita Pizza (7")` / `(10")` / `(12")`. The printed section is in `description` (for example `"Breakfast"`, `"Desi BBQ, 6 pieces"`), which is useful for search. The **shisha** category starts empty: add flavors via `POST /menu/items` with `categoryId: "shisha"`.
+
+### Shisha: priced by type
+
+Shisha is priced by **type**, not by flavor. There are two fixed types, `normal` ("Normal") and `premium` ("Premium"), each with one price. They are created with the database and cannot be added or deleted. Initial prices: Normal Rs 2,000, Premium Rs 2,400.
+
+- **Flavors** (`categoryId: "shisha"`) must have a `shishaTier`. Missing on create, `null` on update, or a value other than `"normal"`/`"premium"` gives **422** `Choose Normal or Premium for this flavor`. Moving a food or drink item into `shisha` needs one too.
+- A flavor's `basePrice` is **ignored** on create and update (send `0`). In responses it is the **current price of its type**, so when Premium's price changes, every Premium flavor's `basePrice` changes with it. The flavor's `updatedAt` does not.
+- Food and drinks: `shishaTier` is always `null`, and a value sent is ignored. Moving a flavor to food or drinks clears its type and keeps its last price unless you send `basePrice`.
+- The `shisha` category is named "Shisha".
+
+`PATCH /menu/shisha-tiers/:id` with `{ "price": 2100 }` and/or `{ "name": "Premium" }` returns **200** `ShishaTier`:
+
+- A new price affects shishas added **from now on**. Existing order lines keep their price.
+- Writes a `menu.updated` audit event (`entity: "shisha_tier"`). No change gives 200 and no event.
+- Errors: **404** `Shisha type not found`; **422** `Price must be greater than zero` (not a whole number above 0); **422** `Name is required`.
+- **Seeded menu:** the production database starts with the restaurant's printed menu (189 items). Items with several prices are separate items: `Chicken Karahi (Half)` / `(Full)`, `Pepper Steak (Chicken)` / `(Beef)`, `Margherita Pizza (7")` / `(10")` / `(12")`. The printed section is in `description` (for example `"Breakfast"`, `"Desi BBQ, 6 pieces"`), which is useful for search. The **shisha** category starts empty: add flavors via `POST /menu/items` with `categoryId: "shisha"` and a `shishaTier`.
 
 ---
 
@@ -422,24 +449,78 @@ Returns **201** `Order` (`running`, `unpaid`, no items).
 - `newCustomerName` always creates a new customer (no duplicate check, by design).
 - An unknown `customerId` gives **404** `Selected customer no longer exists`.
 
+The frontend can keep a new order local and send `POST /orders` only together with its first item, so an abandoned order never reaches the server.
+
+### `PATCH /orders/:id`
+
+Set or change the customer and table of a **running** order, at any time.
+
+```json
+{ "tableNumber": "7" }
+{ "customerId": "cus_..." }
+{ "newCustomerName": "Hira Malik" }
+{ "customerId": null }
+{ "tableNumber": null }
+{ "newCustomerName": "Ali", "tableNumber": null }
+```
+
+Every field is optional, and a field left out keeps its current value. Returns **200** `Order`.
+
+| Field | Meaning |
+| --- | --- |
+| `customerId` | Link an existing customer. `null` removes the customer from the order. |
+| `newCustomerName` | Create a new customer (no duplicate check, the same as `POST /orders`) and link it. Takes precedence over `customerId`. Blank is the same as leaving it out. |
+| `tableNumber` | Set the table (trimmed). `null` or `""` removes it. |
+
+- `customerName` is the customer's current name, the same as on create. Order search (`GET /orders?search=`) follows the new customer and table.
+- If nothing actually changed, returns **200** with the order and writes no audit event.
+- Otherwise writes one `order.updated` event (and `customer.created` when `newCustomerName` is used).
+- Errors, checked in this order:
+  - **404** `Order not found` (also for a discarded order)
+  - **409** `Order #2186 is completed and can no longer change` (code `ORDER_CLOSED`)
+  - **404** `Selected customer no longer exists` (unknown `customerId`)
+  - **422** `Enter a customer name or a table number`: the order would be left with neither. Nothing is changed and no customer is created.
+
+### `DELETE /orders/:id`
+
+Discard a **running** order with **no items**. No body. Returns **204** with no content.
+
+An order with no items was never really started, so it leaves history instead of staying as cancelled. Use this when staff press **Cancel** on an order whose ticket is empty; use `POST /orders/:id/cancel` when it has items.
+
+- Afterwards the order is not returned by `GET /orders`, `GET /orders/:id` (**404**), or any report (totals, order counts, `runningOrders`, customer visits). Every other call on it gives **404** `Order not found`.
+- Lines that were added and then removed don't count: such an order can be discarded.
+- Its order number is not reused, so a gap in order numbers is expected.
+- Writes an `order.discarded` event. The order's earlier events (`order.created`, `item.added`, `item.removed`, `order.updated`) stay in the audit log.
+
+| Case | Status | `message` | `code` |
+| --- | --- | --- | --- |
+| Unknown or already discarded | 404 | `Order not found` | `NOT_FOUND` |
+| Not running | 409 | `Order #2186 is completed and can no longer change` (or `cancelled`) | `ORDER_CLOSED` |
+| Has items | 409 | `Only an order with no items can be discarded. Cancel it instead` | `ORDER_NOT_EMPTY` |
+
 ### `POST /orders/:id/items`
 
 ```json
 { "kind": "menu", "menuItemId": "itm_chicken_karahi_half", "quantity": 1 }
 { "kind": "menu", "menuItemId": "itm_fries", "quantity": 2, "unitPrice": 450 }
-{ "kind": "shisha", "flavorIds": ["itm_mint", "itm_paan"], "quantity": 1, "unitPrice": 2000 }
+{ "kind": "shisha", "flavorIds": ["itm_mint", "itm_paan"], "quantity": 1 }
+{ "kind": "shisha", "flavorIds": ["itm_kiwi", "itm_mango_ice", "itm_peach"], "quantity": 2, "unitPrice": 2200 }
 ```
 
 Returns **200** `Order`.
 
-- `unitPrice` is optional for menu items (defaults to `basePrice`) and **required** for shisha.
-- **Consolidation:** the same menu item at the same `unitPrice`, or the same flavor combination (in any order) at the same `unitPrice`, increases the existing line's quantity. A different price creates a new line.
-- Shisha `basePrice` is the **highest** flavor price (not the sum). The line `name` is the flavor names A–Z, for example `Mint + Paan`.
-- Errors:
+- `unitPrice` is optional: menu items default to `basePrice`, shisha to its **type's current price**. `0` is allowed (complimentary).
+- A shisha has **1 to 3 flavors** (duplicate ids count once), and they must **all be the same type**.
+- Shisha line `basePrice` is the type's price when the line is added, and `shishaTier` is the type (both snapshots). The line `name` is the flavor names A–Z, for example `Mint + Paan`.
+- **Consolidation:** the same menu item at the same `unitPrice`, or the same flavor combination (in any order) of the same type at the same `unitPrice`, increases the existing line's quantity. A different price creates a new line, plus an `item.price_changed` event.
+- Errors, checked in this order:
   - **409** `Order #2186 is completed and can no longer change`
+  - **422** `Choose at least one valid flavor` (no ids, or an id that is not a shisha flavor)
   - **422** `Kiwi is marked unavailable`
-  - **422** `Choose at least one valid flavor`
-  - **404** `Menu item not found`
+  - **422** `A shisha can have up to 3 flavors`
+  - **422** `All flavors in one shisha must be the same type: all Normal or all Premium`
+  - **422** `Price cannot be negative`
+  - **404** `Menu item not found` (menu items)
 
 ### `PATCH /orders/:id/items/:lineId`
 
@@ -456,7 +537,7 @@ Returns `Order`.
 
 Optional body `{ "reason": "Customer changed mind" }`. Returns `Order`.
 
-To **undo** a removal, re-add the item with `POST /orders/:id/items` (same `menuItemId`/`flavorIds`, `quantity` and `unitPrice`).
+To **undo** a removal, re-add the item with `POST /orders/:id/items` (same `menuItemId`/`flavorIds`, `quantity` and `unitPrice`). The shisha rules above apply to the re-add.
 
 ### `POST /orders/:id/checkout`
 
@@ -495,7 +576,7 @@ Idempotency-Key: 6f1c2a9e-...
 
 ### Concurrency
 
-Several tills can edit the same running order. Each change locks the order, so consolidation and totals are always consistent. Refetch, or use the returned `Order`, after each action.
+Several tills can edit the same running order. Each change (including `PATCH` and `DELETE /orders/:id`) locks the order, so consolidation and totals are always consistent. Refetch, or use the returned `Order`, after each action.
 
 ---
 
@@ -509,7 +590,7 @@ Returns `{ "items": AuditEvent[], "total": number }`, newest first.
 | --- | --- |
 | `search` | case-insensitive match on label, actor, prev, next, details, type |
 | `type` | one event type, or `all` |
-| `types` | comma-separated types: `order.created,order.cancelled` |
+| `types` | comma-separated types: `order.created,order.cancelled,order.discarded` |
 | `from`, `to` | `YYYY-MM-DD` business dates of the event time |
 | `orderId` | events for one order (the Activity tab) |
 | `offset`, `limit` | default `0` / `60`; `limit` up to 100000 for exports |
@@ -519,17 +600,19 @@ Read-only: there are no write endpoints, and the database rejects edits and dele
 | Type | `prev` / `next` / `details` |
 | --- | --- |
 | `order.created` | `details`: `"Hira Malik, Table 7"` |
-| `item.added` | `next`: `"2 × Smash Beef Burger"` / `"1 × Shisha: Mint + Paan"` |
-| `item.quantity_changed` | `prev`/`next`: quantities; `details`: line name |
+| `item.added` | `next`: `"2 × Smash Beef Burger"` / `"1 × Premium shisha: Mint + Paan"` |
+| `item.quantity_changed` | `prev`/`next`: quantities; `details`: line name (`"Premium shisha: Mint + Paan"` for shisha) |
 | `item.price_changed` | `prev`/`next`: unit prices; `details`: line name |
-| `item.removed` | `prev`: `"2 × Name"`; `details`: reason |
+| `item.removed` | `prev`: `"2 × Name"` (`"2 × Premium shisha: Mint + Paan"`); `details`: reason |
 | `payment.recorded` | `next`: amount; `details`: `"Cash, received 6000"` or `"Online"` |
 | `order.completed` | |
 | `order.cancelled` | `details`: reason |
+| `order.updated` | `prev`/`next`: customer and table before and after, in the `order.created` format: `"Hira Malik, Table 7"` → `"Table 9"`; `"None"` when there was neither |
+| `order.discarded` | none (`entityId` is the order id, `entityLabel` `"#2186"`) |
 | `customer.created` | |
 | `customer.updated` | `prev`/`next`: `"name: ..."` |
-| `menu.created` | `next`: base price |
-| `menu.updated` | `prev`/`next`: `"basePrice: 1800"` → `"basePrice: 2000"` (`field: value`, comma-separated) |
+| `menu.created` | `next`: base price; for a flavor, its type: `"Premium flavor"` |
+| `menu.updated` | `prev`/`next`: `"basePrice: 1800"` → `"basePrice: 2000"` (`field: value`, comma-separated). For a shisha type: `entity: "shisha_tier"`, `entityId: "premium"`, `entityLabel: "Premium shisha"`, `"price: 2400"` → `"price: 2600"` |
 | `settings.updated` | `prev`/`next`: `"day starts 4:00"` → `"day starts 5:00"`, `"name: ..."` |
 | `auth.signed_in` | `details`: `"Remembered device"` when applicable |
 | `auth.signed_out`, `auth.password_changed`, `staff.password_reset` | |
@@ -576,7 +659,12 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 | `/orders` paging | none | optional `limit` / `offset` | Optional |
 | Idempotency | proposed | `Idempotency-Key` supported | Recommended for create, add item, checkout |
 | Menu | demo data | real menu, multi-price items split | Item names include the variant in brackets |
-| Health | none | `GET /health` | Optional (uptime checks) |
+| Health | none | `GET /health` (also `HEAD`) | Optional (uptime checks) |
+| Shisha pricing | per flavor, mixed shisha at the highest flavor price | per type (Normal / Premium); 1 to 3 flavors of one type; `unitPrice` optional | Use `/menu/shisha-tiers`, `MenuItem.shishaTier`, `OrderItem.shishaTier` |
+| Usernames | `/^[a-z0-9._-]{3,32}$/` | `/^[a-z0-9._@+-]{3,64}$/` (email addresses allowed) | Relax the staff form's check |
+| Order customer and table | set only on create | `PATCH /orders/:id` changes them on a running order | Use it from the order page |
+| Empty orders | cancel keeps them in history | `DELETE /orders/:id` discards a running order with no items (204) | Use it for **Cancel** on an empty ticket |
+| Audit types | | adds `order.updated`, `order.discarded` | Add labels for them in the activity views |
 
 ---
 
@@ -584,7 +672,7 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 
 | Method | Path | Auth | Returns |
 | --- | --- | --- | --- |
-| GET | `/health` | public | `{status}` |
+| GET, HEAD | `/health` | public | `{status}` |
 | POST | `/auth/login` | public | `AuthSession` |
 | POST | `/auth/refresh` | public | `AuthSession` |
 | POST | `/auth/logout` | yes | 204 |
@@ -600,12 +688,16 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 | GET | `/menu/items` | yes | `MenuItem[]` |
 | POST | `/menu/items` | yes | 201 `MenuItem` |
 | PATCH | `/menu/items/:id` | yes | `MenuItem` |
+| GET | `/menu/shisha-tiers` | yes | `ShishaTier[]` |
+| PATCH | `/menu/shisha-tiers/:id` | yes | `ShishaTier` |
 | GET | `/customers` | yes | `Customer[]` |
 | POST | `/customers` | yes | 201 `Customer` |
 | PATCH | `/customers/:id` | yes | `Customer` |
 | GET | `/orders` | yes | `Order[]` |
 | GET | `/orders/:id` | yes | `Order` |
 | POST | `/orders` | yes | 201 `Order` |
+| PATCH | `/orders/:id` | yes | `Order` |
+| DELETE | `/orders/:id` | yes | 204 |
 | POST | `/orders/:id/items` | yes | `Order` |
 | PATCH | `/orders/:id/items/:lineId` | yes | `Order` |
 | DELETE | `/orders/:id/items/:lineId` | yes | `Order` |

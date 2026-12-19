@@ -1,4 +1,4 @@
-"""Orders: create, edit running orders, checkout, cancel.
+"""Orders: create, edit running orders, checkout, cancel, discard.
 
 Every mutation locks the order row (SELECT ... FOR UPDATE) for the whole
 transaction, so several tills editing one ticket never race on
@@ -13,7 +13,7 @@ from datetime import date
 from typing import Literal
 
 import asyncpg
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 
 from .. import idempotency
 from ..audit import AuditBatch
@@ -21,7 +21,16 @@ from ..deps import Conn, CurrentActor
 from ..errors import bad_request, conflict, not_found
 from ..ids import new_id
 from ..responses import RawJSON
-from ..schemas import AddItemIn, AddShishaIn, CancelIn, CheckoutIn, LinePatchIn, OrderCreateIn, RemoveLineIn
+from ..schemas import (
+    AddItemIn,
+    AddShishaIn,
+    CancelIn,
+    CheckoutIn,
+    LinePatchIn,
+    OrderCreateIn,
+    OrderUpdateIn,
+    RemoveLineIn,
+)
 from ..sqljson import ORDER
 from ..text import clean, like_pattern
 from .customers import customer_name, insert_customer
@@ -64,15 +73,18 @@ async def _finish(conn: asyncpg.Connection, order_id: str, audit: AuditBatch) ->
 
 
 async def _doc(conn: asyncpg.Connection, order_id: str) -> str | None:
-    return await conn.fetchval(f"SELECT {ORDER} FROM orders o WHERE o.id = $1", order_id)
+    return await conn.fetchval(f"SELECT {ORDER} FROM orders o WHERE o.id = $1 AND o.discarded_at IS NULL", order_id)
 
 
 # Lock the order and read one of its live lines in a single round trip.
 _LOCK_WITH_LINE = """
-SELECT o.number, o.status, i.id AS line_id, i.name, i.quantity, i.unit_price
+SELECT o.number, o.status, i.id AS line_id, i.name, i.quantity, i.unit_price,
+       CASE WHEN i.kind = 'shisha' THEN coalesce(t.name, initcap(i.shisha_tier)) || ' shisha: ' || i.name
+            ELSE i.name END AS label
 FROM orders o
 LEFT JOIN order_items i ON i.id = $2 AND i.order_id = o.id AND i.removed_at IS NULL
-WHERE o.id = $1
+LEFT JOIN shisha_tiers t ON t.id = i.shisha_tier
+WHERE o.id = $1 AND o.discarded_at IS NULL
 FOR UPDATE OF o
 """
 
@@ -85,12 +97,17 @@ async def _lock_line(conn: asyncpg.Connection, order_id: str, line_id: str) -> a
     return row
 
 
+def _who(customer_name: str | None, table: str | None) -> str:
+    """"Hira Malik, Table 7", "Table 7", "Hira Malik" or "" (the order.created details format)."""
+    return ", ".join(p for p in (customer_name, table and f"Table {table}") if p)
+
+
 def _removed_event(audit: AuditBatch, order_id: str, row: asyncpg.Record, reason: str | None) -> None:
     audit.order(
         "item.removed",
         order_id,
         row["number"],
-        prev=f"{row['quantity']} × {row['name']}",
+        prev=f"{row['quantity']} × {row['label']}",
         details=clean(reason) or None,
     )
 
@@ -110,7 +127,7 @@ async def list_orders(
     limit: int | None = Query(default=None, ge=1, le=100_000),
     offset: int = Query(default=0, ge=0),
 ):
-    where: list[str] = []
+    where: list[str] = ["o.discarded_at IS NULL"]
     args: list = []
 
     def arg(v) -> str:
@@ -137,7 +154,7 @@ async def list_orders(
 
     sql = f"""
         SELECT coalesce(json_agg({ORDER} ORDER BY o.created_at DESC, o.number DESC), '[]'::json)
-        FROM (SELECT * FROM orders o {"WHERE " + " AND ".join(where) if where else ""}
+        FROM (SELECT * FROM orders o WHERE {" AND ".join(where)}
               ORDER BY o.created_at DESC, o.number DESC{page}) o
     """
     return RawJSON(await conn.fetchval(sql, *args))
@@ -190,12 +207,7 @@ async def create_order(body: OrderCreateIn, request: Request, actor: CurrentActo
             table,
             actor.id,
         )
-        audit.order(
-            "order.created",
-            order_id,
-            row["number"],
-            details=", ".join(p for p in (name, table and f"Table {table}") if p) or None,
-        )
+        audit.order("order.created", order_id, row["number"], details=_who(name, table) or None)
         await audit.flush(conn)
         await idempotency.finish(conn, actor, key, 201, row["doc"])
     return RawJSON(row["doc"], status_code=201)
@@ -206,18 +218,19 @@ async def create_order(body: OrderCreateIn, request: Request, actor: CurrentActo
 _LOCK_FOR_MENU = """
 SELECT o.number, o.status, m.id AS item_id, m.name, m.category_id, m.base_price, m.available
 FROM orders o LEFT JOIN menu_items m ON m.id = $2
-WHERE o.id = $1
+WHERE o.id = $1 AND o.discarded_at IS NULL
 FOR UPDATE OF o
 """
 
 _LOCK_FOR_SHISHA = """
 SELECT o.number, o.status,
        (SELECT coalesce(jsonb_agg(jsonb_build_object(
-                    'id', m.id, 'name', m.name, 'basePrice', m.base_price,
-                    'available', m.available, 'category', m.category_id)), '[]'::jsonb)
-        FROM menu_items m WHERE m.id = ANY($2::text[])) AS flavors
+                    'id', m.id, 'name', m.name, 'available', m.available, 'category', m.category_id,
+                    'tier', m.shisha_tier, 'tierName', t.name, 'tierPrice', t.price)), '[]'::jsonb)
+        FROM menu_items m LEFT JOIN shisha_tiers t ON t.id = m.shisha_tier
+        WHERE m.id = ANY($2::text[])) AS flavors
 FROM orders o
-WHERE o.id = $1
+WHERE o.id = $1 AND o.discarded_at IS NULL
 FOR UPDATE OF o
 """
 
@@ -246,7 +259,7 @@ _UPSERT_SHISHA_LINE = """
 WITH ex AS (
     SELECT id, quantity FROM order_items
     WHERE order_id = $1 AND removed_at IS NULL AND kind = 'shisha'
-      AND combo_key = $2 AND unit_price = $3 AND notes IS NOT DISTINCT FROM $4::text
+      AND combo_key = $2 AND shisha_tier = $10 AND unit_price = $3 AND notes IS NOT DISTINCT FROM $4::text
     LIMIT 1
 ),
 up AS (
@@ -255,12 +268,15 @@ up AS (
 ),
 ins AS (
     INSERT INTO order_items (id, order_id, kind, category, name, base_price, unit_price, quantity, notes,
-                             combo_key, flavors)
-    SELECT $6, $1, 'shisha', 'shisha', $7, $8, $3, $5, $4::text, $2, $9::jsonb
+                             combo_key, flavors, shisha_tier)
+    SELECT $6, $1, 'shisha', 'shisha', $7, $8, $3, $5, $4::text, $2, $9::jsonb, $10
     WHERE NOT EXISTS (SELECT 1 FROM ex)
 )
 SELECT prev FROM up
 """
+
+
+MAX_FLAVORS = 3
 
 
 def _combo_name(names: list[str]) -> str:
@@ -281,19 +297,29 @@ async def add_item(order_id: str, body: AddItemIn, request: Request, actor: Curr
             o = _assert_found(await conn.fetchrow(_LOCK_FOR_SHISHA, order_id, flavor_ids))
             _assert_running(o)
             flavors = o["flavors"]
-            if len(flavors) != len(flavor_ids) or any(f["category"] != "shisha" for f in flavors):
-                raise bad_request("Choose at least one valid flavor")
+            if (
+                not flavor_ids
+                or len(flavors) != len(flavor_ids)
+                or any(f["category"] != "shisha" or f["tier"] is None for f in flavors)
+            ):
+                raise bad_request("Choose at least one valid flavor", fields={"flavorIds": "Choose at least one valid flavor"})
+            flavors.sort(key=lambda f: (f["name"].casefold(), f["name"]))
             for f in flavors:
                 if not f["available"]:
                     raise bad_request(f"{f['name']} is marked unavailable", "ITEM_UNAVAILABLE")
-            if body.unitPrice <= 0:
-                raise bad_request("Shisha price must be greater than zero")
+            if len(flavors) > MAX_FLAVORS:
+                raise bad_request(f"A shisha can have up to {MAX_FLAVORS} flavors", fields={"flavorIds": "Too many flavors"})
+            if len({f["tier"] for f in flavors}) > 1:
+                raise bad_request(
+                    "All flavors in one shisha must be the same type: all Normal or all Premium", "MIXED_SHISHA_TYPES"
+                )
+            if body.unitPrice is not None and body.unitPrice < 0:
+                raise bad_request("Price cannot be negative", fields={"unitPrice": "Cannot be negative"})
 
-            flavors.sort(key=lambda f: (f["name"].casefold(), f["name"]))
+            tier, tier_name, base_price = flavors[0]["tier"], flavors[0]["tierName"], flavors[0]["tierPrice"]
             name = _combo_name([f["name"] for f in flavors])
-            label = f"Shisha: {name}"
-            base_price = max(f["basePrice"] for f in flavors)
-            unit_price = body.unitPrice
+            label = f"{tier_name} shisha: {name}"
+            unit_price = body.unitPrice if body.unitPrice is not None else base_price
             prev_qty = await conn.fetchval(
                 _UPSERT_SHISHA_LINE,
                 order_id,
@@ -305,6 +331,7 @@ async def add_item(order_id: str, body: AddItemIn, request: Request, actor: Curr
                 name,
                 base_price,
                 [{"id": new_id("fs"), "flavorId": f["id"], "flavorName": f["name"]} for f in flavors],
+                tier,
             )
         else:
             o = _assert_found(await conn.fetchrow(_LOCK_FOR_MENU, order_id, body.menuItemId))
@@ -365,13 +392,13 @@ async def patch_line(order_id: str, line_id: str, body: LinePatchIn, actor: Curr
             if body.quantity is not None and body.quantity != quantity:
                 audit.order(
                     "item.quantity_changed", order_id, row["number"],
-                    prev=str(quantity), next=str(body.quantity), details=row["name"],
+                    prev=str(quantity), next=str(body.quantity), details=row["label"],
                 )  # fmt: skip
                 quantity = body.quantity
             if body.unitPrice is not None and body.unitPrice != price:
                 audit.order(
                     "item.price_changed", order_id, row["number"],
-                    prev=str(price), next=str(body.unitPrice), details=row["name"],
+                    prev=str(price), next=str(body.unitPrice), details=row["label"],
                 )  # fmt: skip
                 price = body.unitPrice
             if not audit.events:
@@ -413,7 +440,7 @@ async def checkout(order_id: str, body: CheckoutIn, request: Request, actor: Cur
                 SELECT o.number, o.status, o.payment_status, o.total, o.customer_id,
                        EXISTS (SELECT 1 FROM order_items i
                                WHERE i.order_id = o.id AND i.removed_at IS NULL) AS has_items
-                FROM orders o WHERE o.id = $1
+                FROM orders o WHERE o.id = $1 AND o.discarded_at IS NULL
                 FOR UPDATE OF o
                 """,
                 order_id,
@@ -475,7 +502,8 @@ async def cancel(order_id: str, actor: CurrentActor, conn: Conn, body: CancelIn 
     async with conn.transaction():
         o = _assert_found(
             await conn.fetchrow(
-                "SELECT number, status, payment_status FROM orders WHERE id = $1 FOR UPDATE", order_id
+                "SELECT number, status, payment_status FROM orders WHERE id = $1 AND discarded_at IS NULL FOR UPDATE",
+                order_id,
             )
         )
         if o["payment_status"] == "paid":
@@ -496,3 +524,102 @@ async def cancel(order_id: str, actor: CurrentActor, conn: Conn, body: CancelIn 
             *args,
         )
     return RawJSON(doc)
+
+
+# ---------------------------------------------------------------- customer / table
+
+
+@router.patch("/{order_id}", summary="Set or change the customer and table of a running order")
+async def update_order(order_id: str, body: OrderUpdateIn, actor: CurrentActor, conn: Conn):
+    sent = body.model_fields_set
+    new_name = clean(body.newCustomerName) or None
+    async with conn.transaction():
+        o = _assert_found(
+            await conn.fetchrow(
+                """
+                SELECT number, status, customer_id, customer_name, table_number
+                FROM orders WHERE id = $1 AND discarded_at IS NULL
+                FOR UPDATE
+                """,
+                order_id,
+            )
+        )
+        _assert_running(o)
+
+        customer_id, name = o["customer_id"], o["customer_name"]
+        if new_name:
+            customer_id, name = None, customer_name(new_name)  # created below, once validated
+        elif "customerId" in sent:
+            if body.customerId:
+                row = await conn.fetchrow("SELECT id, name FROM customers WHERE id = $1", body.customerId)
+                if row is None:
+                    raise not_found("Selected customer no longer exists")
+                customer_id, name = row["id"], row["name"]
+            else:
+                customer_id = name = None
+        table = (clean(body.tableNumber) or None) if "tableNumber" in sent else o["table_number"]
+
+        if not (customer_id or new_name) and not table:
+            raise bad_request("Enter a customer name or a table number")
+        if not new_name and customer_id == o["customer_id"] and table == o["table_number"]:
+            return RawJSON(await _doc(conn, order_id))
+
+        audit = AuditBatch.of(actor)
+        if new_name:
+            row = await insert_customer(conn, audit, name)
+            customer_id, name = row["id"], row["name"]
+        audit.order(
+            "order.updated",
+            order_id,
+            o["number"],
+            prev=_who(o["customer_name"], o["table_number"]) or "None",
+            next=_who(name, table) or "None",
+        )
+        args: list = [order_id, customer_id, name, table]
+        audit_cte = audit.cte(args)
+        doc = await conn.fetchval(
+            f"""
+            WITH {audit_cte}
+            UPDATE orders o SET customer_id = $2::text, customer_name = $3::text, table_number = $4::text,
+                   updated_at = now()
+            WHERE o.id = $1
+            RETURNING {ORDER}
+            """,
+            *args,
+        )
+    return RawJSON(doc)
+
+
+@router.delete("/{order_id}", status_code=204, summary="Discard a running order that has no items")
+async def discard_order(order_id: str, actor: CurrentActor, conn: Conn):
+    async with conn.transaction():
+        o = _assert_found(
+            await conn.fetchrow(
+                """
+                SELECT o.number, o.status, o.payment_status,
+                       EXISTS (SELECT 1 FROM order_items i
+                               WHERE i.order_id = o.id AND i.removed_at IS NULL) AS has_items,
+                       EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id) AS has_payments
+                FROM orders o WHERE o.id = $1 AND o.discarded_at IS NULL
+                FOR UPDATE OF o
+                """,
+                order_id,
+            )
+        )
+        _assert_running(o)
+        if o["has_items"]:
+            raise conflict("Only an order with no items can be discarded. Cancel it instead", "ORDER_NOT_EMPTY")
+        if o["has_payments"] or o["payment_status"] == "paid":
+            raise conflict("Paid orders cannot be discarded", "ALREADY_PAID")
+        audit = AuditBatch.of(actor)
+        audit.order("order.discarded", order_id, o["number"])
+        args: list = [order_id]
+        audit_cte = audit.cte(args)
+        await conn.execute(
+            f"""
+            WITH {audit_cte}
+            UPDATE orders SET discarded_at = now(), updated_at = now() WHERE id = $1
+            """,
+            *args,
+        )
+    return Response(status_code=204)

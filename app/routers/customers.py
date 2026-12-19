@@ -63,7 +63,7 @@ async def rename_customer(customer_id: str, body: CustomerIn, actor: CurrentActo
             await conn.execute("UPDATE customers SET name = $2, updated_at = now() WHERE id = $1", customer_id, name)
             # Running orders show the current name; closed orders keep their snapshot.
             await conn.execute(
-                "UPDATE orders SET customer_name = $2 WHERE customer_id = $1 AND status = 'running'",
+                "UPDATE orders SET customer_name = $2 WHERE customer_id = $1 AND status = 'running' AND discarded_at IS NULL",
                 customer_id,
                 name,
             )

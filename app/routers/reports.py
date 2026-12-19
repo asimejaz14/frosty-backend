@@ -31,7 +31,7 @@ def _orders_cte(name: str, where: str) -> str:
         SELECT o.id, o.number, o.status, o.payment_status, o.business_date, o.created_at,
                o.completed_at, o.total, o.customer_id, p.amount AS pay_amount, p.method AS pay_method
         FROM orders o LEFT JOIN payments p ON p.order_id = o.id
-        WHERE {where})"""
+        WHERE o.discarded_at IS NULL AND ({where}))"""
 
 
 def _lines_cte(name: str, orders: str) -> str:
@@ -105,7 +105,7 @@ def _adjustments(lines: str) -> str:
 
 def _running_docs(where: str) -> str:
     return f"""(SELECT coalesce(json_agg({ORDER} ORDER BY o.created_at), '[]'::json)
-        FROM orders o WHERE o.status = 'running' AND {where})"""
+        FROM orders o WHERE o.status = 'running' AND o.discarded_at IS NULL AND {where})"""
 
 
 def _check_range(start: date, end: date) -> None:
@@ -174,7 +174,7 @@ WITH
     pv AS (SELECT customer_id, count(*) AS n FROM ord
            WHERE status = 'completed' AND customer_id IS NOT NULL GROUP BY 1),
     pv_before AS (SELECT o.customer_id, count(*) AS n FROM orders o
-                  WHERE o.status = 'completed' AND o.business_date < $1::date
+                  WHERE o.status = 'completed' AND o.discarded_at IS NULL AND o.business_date < $1::date
                     AND o.customer_id IN (SELECT customer_id FROM pv)
                   GROUP BY 1),
     days AS (SELECT o.business_date, count(*) AS orders,
