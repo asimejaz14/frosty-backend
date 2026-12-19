@@ -27,8 +27,9 @@ class Settings(BaseSettings):
     access_token_ttl_seconds: int = 3 * 24 * 3600
     refresh_token_ttl_seconds: int = 30 * 24 * 3600
 
-    # Comma-separated list of allowed frontend origins.
-    cors_origins: str = "http://localhost:3000"
+    # "*" allows any origin (safe here: auth is a bearer header, not cookies).
+    # Or a comma-separated list, e.g. "https://pos.example.com,http://localhost:3000".
+    cors_origins: str = "*"
 
     # Sign-in throttling.
     login_max_failures: int = 5
