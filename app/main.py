@@ -79,7 +79,8 @@ def create_app() -> FastAPI:
     for r in (auth, staff, settings, menu, customers, orders, audit, reports):
         v1.include_router(r.router)
 
-    @v1.get("/health", tags=["meta"], summary="Liveness and database check")
+    # HEAD too: uptime monitors (UptimeRobot) probe with HEAD by default.
+    @v1.api_route("/health", methods=["GET", "HEAD"], tags=["meta"], summary="Liveness and database check")
     async def health():
         async with pool().acquire() as conn:
             await conn.fetchval("SELECT 1")

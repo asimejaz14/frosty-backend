@@ -13,7 +13,7 @@ from ..text import USERNAME_RE, clean, initials_of
 
 router = APIRouter(prefix="/staff", tags=["staff"])
 
-USERNAME_RULE = "Username needs 3 to 32 lowercase letters, numbers, dots or dashes"
+USERNAME_RULE = "Username needs 3 to 64 lowercase letters, numbers, dots, dashes, or an email address"
 
 
 def _username(raw: str) -> str:

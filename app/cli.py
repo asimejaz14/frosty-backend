@@ -23,7 +23,7 @@ async def create_staff(name: str, username: str, password: str | None) -> None:
     if not name:
         sys.exit("Name is required")
     if not USERNAME_RE.match(username):
-        sys.exit("Username needs 3 to 32 lowercase letters, numbers, dots or dashes")
+        sys.exit("Username needs 3 to 64 lowercase letters, numbers, dots, dashes, or an email address")
     if password is None:
         password = getpass.getpass("Password: ")
         if password != getpass.getpass("Repeat password: "):

@@ -1,7 +1,8 @@
 import re
 
 _WS = re.compile(r"\s+")
-USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
+# Plain handles ("areeba") or email addresses ("adeel@frosty.com").
+USERNAME_RE = re.compile(r"^[a-z0-9._@+-]{3,64}$")
 
 
 def clean(value: str | None) -> str:
