@@ -83,6 +83,7 @@ class MenuItemCreateIn(In):
     description: str | None = Field(default=None, max_length=500)
     basePrice: int | None = None  # ignored for shisha flavors (their type sets the price)
     shishaTier: str | None = Field(default=None, max_length=20)  # required for shisha flavors
+    section: str | None = None  # food and drinks only; length checked in the router
     available: StrictBool = True
     imageUrl: str | None = None
 
@@ -95,6 +96,7 @@ class MenuItemUpdateIn(In):
     description: str | None = Field(default=None, max_length=500)
     basePrice: int | None = None
     shishaTier: str | None = Field(default=None, max_length=20)
+    section: str | None = None
     available: StrictBool | None = None
     imageUrl: str | None = None
 

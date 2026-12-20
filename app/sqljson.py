@@ -21,7 +21,7 @@ SETTINGS = """json_build_object(
 MENU_ITEM = """json_build_object(
     'id', m.id, 'categoryId', m.category_id, 'name', m.name, 'description', m.description,
     'basePrice', coalesce((SELECT t.price FROM shisha_tiers t WHERE t.id = m.shisha_tier), m.base_price),
-    'shishaTier', m.shisha_tier, 'available', m.available, 'imageUrl', m.image_url,
+    'shishaTier', m.shisha_tier, 'section', m.section, 'available', m.available, 'imageUrl', m.image_url,
     'createdAt', iso(m.created_at), 'updatedAt', iso(m.updated_at))"""
 
 # alias t

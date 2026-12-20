@@ -18,6 +18,7 @@ _COLUMNS = {
     "description": "description",
     "basePrice": "base_price",
     "shishaTier": "shisha_tier",
+    "section": "section",
     "available": "available",
     "imageUrl": "image_url",
 }
@@ -36,6 +37,18 @@ def _check_tier(tier: str | None) -> str:
     if tier not in SHISHA_TIERS:
         raise bad_request(TIER_RULE, fields={"shishaTier": TIER_RULE})
     return tier
+
+
+SECTION_MAX = 40
+
+
+def _section(raw: str | None) -> str | None:
+    """Trimmed, inner whitespace collapsed; empty means none."""
+    section = clean(raw) or None
+    if section and len(section) > SECTION_MAX:
+        msg = f"Section can be up to {SECTION_MAX} characters"
+        raise bad_request(msg, fields={"section": msg})
+    return section
 
 
 def _text(v) -> str:
@@ -116,18 +129,19 @@ async def create_item(body: MenuItemCreateIn, actor: CurrentActor, conn: Conn):
     name = clean(body.name)
     if not name:
         raise bad_request("Name is required", fields={"name": "Required"})
-    tier = None
+    tier = section = None
     if body.categoryId == "shisha":
-        tier = _check_tier(body.shishaTier)  # basePrice is ignored: the type sets the price
+        tier = _check_tier(body.shishaTier)  # basePrice and section are ignored for flavors
     else:
         _check_price(body.basePrice if body.basePrice is not None else 0)
+        section = _section(body.section)
     item_id = new_id("itm")
     async with conn.transaction():
         row = await conn.fetchrow(
             f"""
             INSERT INTO menu_items AS m (id, category_id, name, description, base_price, available, image_url,
-                                         shisha_tier)
-            VALUES ($1, $2, $3, $4, coalesce((SELECT price FROM shisha_tiers WHERE id = $8), $5), $6, $7, $8)
+                                         shisha_tier, section)
+            VALUES ($1, $2, $3, $4, coalesce((SELECT price FROM shisha_tiers WHERE id = $8), $5), $6, $7, $8, $9)
             RETURNING {MENU_ITEM} AS doc, (SELECT name FROM shisha_tiers WHERE id = $8) AS tier_name
             """,
             item_id,
@@ -138,6 +152,7 @@ async def create_item(body: MenuItemCreateIn, actor: CurrentActor, conn: Conn):
             body.available,
             body.imageUrl,
             tier,
+            section,
         )
         doc = row["doc"]
         audit = AuditBatch.of(actor)
@@ -161,6 +176,8 @@ async def update_item(item_id: str, body: MenuItemUpdateIn, actor: CurrentActor,
             raise bad_request("Name is required", fields={"name": "Required"})
     if "description" in patch:
         patch["description"] = (patch["description"] or "").strip() or None
+    if "section" in patch:
+        patch["section"] = _section(patch["section"])
     for required in ("categoryId", "available"):
         if required in patch and patch[required] is None:
             raise bad_request(f"{required} cannot be empty")
@@ -174,8 +191,11 @@ async def update_item(item_id: str, body: MenuItemUpdateIn, actor: CurrentActor,
         if cur is None:
             raise not_found("Menu item not found")
         if (patch.get("categoryId") or cur["category_id"]) == "shisha":
-            # Flavors: the type sets the price, so basePrice is ignored.
+            # Flavors: the type sets the price, so basePrice is ignored; they have no section.
             patch.pop("basePrice", None)
+            patch.pop("section", None)
+            if cur["section"] is not None:  # food or a drink becoming a flavor
+                patch["section"] = None
             if "shishaTier" in patch:
                 _check_tier(patch["shishaTier"])
             elif cur["shisha_tier"] is None:  # becoming a flavor

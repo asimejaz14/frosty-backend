@@ -658,3 +658,124 @@ async def test_discard_empty_order(client, auth, menu_ids):
     # Both new types are accepted by the audit filters.
     r = await client.get("/audit", headers=auth, params={"types": "order.updated,order.discarded"})
     assert r.status_code == 200 and {e["type"] for e in r.json()["items"]} == {"order.updated", "order.discarded"}
+
+
+# ---------------------------------------------------------------- menu sections, dashboard shisha ranking
+
+
+async def test_menu_sections(client, auth):
+    # 1. Every item has a section key; flavors have null.
+    items = (await client.get("/menu/items", headers=auth)).json()
+    assert all("section" in i for i in items)
+    assert all(i["section"] is None for i in items if i["categoryId"] == "shisha")
+    # 6. Backfilled from the printed description.
+    tikka = next(i for i in items if i["id"] == "itm_fish_tikka")
+    assert tikka["section"] == "Desi BBQ" and tikka["description"] == "Desi BBQ, 8-9 pieces"
+    assert next(i for i in items if i["id"] == "itm_cheese_omelette")["section"] == "Breakfast"
+
+    # 2. Trimmed and collapsed on create.
+    r = await client.post("/menu/items", headers=auth, json={
+        "categoryId": "food", "name": "Margherita", "basePrice": 1500, "section": "  Thin   crust  pizza ",
+    })
+    assert r.status_code == 201 and r.json()["section"] == "Thin crust pizza"
+    pid = r.json()["id"]
+    r = await client.post("/menu/items", headers=auth, json={"categoryId": "food", "name": "Plain", "basePrice": 100})
+    assert r.json()["section"] is None
+
+    # Change, then 3. clear with "" -> null and menu.updated.
+    r = await client.patch(f"/menu/items/{pid}", headers=auth, json={"section": "Pizza"})
+    assert r.json()["section"] == "Pizza"
+    ev = (await client.get("/audit", headers=auth, params={"type": "menu.updated"})).json()["items"][0]
+    assert ev["prev"] == "section: Thin crust pizza" and ev["next"] == "section: Pizza"
+    r = await client.patch(f"/menu/items/{pid}", headers=auth, json={"section": ""})
+    assert r.status_code == 200 and r.json()["section"] is None
+    ev = (await client.get("/audit", headers=auth, params={"type": "menu.updated"})).json()["items"][0]
+    assert ev["entityId"] == pid and ev["prev"] == "section: Pizza" and ev["next"] == "section: none"
+
+    # 5. 41 characters: 422 (create and update); 40 is fine.
+    for call in (
+        lambda s: client.post("/menu/items", headers=auth, json={"categoryId": "food", "name": "Y", "basePrice": 1, "section": s}),
+        lambda s: client.patch(f"/menu/items/{pid}", headers=auth, json={"section": s}),
+    ):
+        r = await call("x" * 41)
+        assert r.status_code == 422 and r.json()["message"] == "Section can be up to 40 characters"
+    assert (await client.patch(f"/menu/items/{pid}", headers=auth, json={"section": "x" * 40})).status_code == 200
+
+    # 4. A flavor ignores section.
+    r = await client.post("/menu/items", headers=auth, json={
+        "categoryId": "shisha", "name": "Blueberry", "shishaTier": "normal", "section": "Pizza",
+    })
+    assert r.status_code == 201 and r.json()["section"] is None
+    r = await client.patch(f"/menu/items/{r.json()['id']}", headers=auth, json={"section": "Pizza"})
+    assert r.status_code == 200 and r.json()["section"] is None
+    # Moving an item into shisha clears its section.
+    r = await client.patch(f"/menu/items/{pid}", headers=auth, json={"categoryId": "shisha", "shishaTier": "normal"})
+    assert r.status_code == 200 and r.json()["section"] is None
+
+
+async def test_dashboard_shisha_ranking(client, auth):
+    ids = {}
+    for name in ("Grapefruit", "Lychee"):
+        r = await client.post("/menu/items", headers=auth, json={"categoryId": "shisha", "name": name, "shishaTier": "normal"})
+        ids[name] = r.json()["id"]
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "40"})).json()
+    add = lambda flavors, qty: client.post(f"/orders/{o['id']}/items", headers=auth,  # noqa: E731
+                                           json={"kind": "shisha", "flavorIds": flavors, "quantity": qty})
+    await add([ids["Grapefruit"]], 10)
+    await add([ids["Lychee"], ids["Grapefruit"]], 20)
+
+    d = (await client.get("/reports/dashboard", headers=auth, params={"businessDate": o["businessDate"]})).json()
+    top = d["popular"]["shisha"]
+    assert [(e["label"], e["quantity"], e["sales"]) for e in top[:2]] == [
+        ("Grapefruit + Lychee", 20, 40000),
+        ("Grapefruit", 10, 20000),
+    ]
+    assert len(top) <= 6 and {"flavors", "combos"} <= d["popular"].keys()
+
+
+# ---------------------------------------------------------------- dashboard hourly: by the hour paid
+
+
+async def test_dashboard_hourly_by_payment_time(client, auth, menu_ids):
+    from app.db import pool
+
+    day = "2021-06-01"
+    line = {"kind": "menu", "menuItemId": menu_ids["burger"], "quantity": 1, "unitPrice": 2000}
+
+    async def order(table, pay=True):
+        o = (await client.post("/orders", headers=auth, json={"tableNumber": table})).json()
+        await client.post(f"/orders/{o['id']}/items", headers=auth, json=line)
+        if pay:
+            await client.post(f"/orders/{o['id']}/checkout", headers=auth, json={"method": "cash", "amountReceived": 2000})
+        return o["id"]
+
+    late, after_day, running = await order("50"), await order("51"), await order("52", pay=False)
+    local = "(($2::date + $3::text::interval)::timestamp AT TIME ZONE (SELECT timezone FROM settings))"
+    async with pool().acquire() as conn:
+        # Created 19:10, paid 21:30 local.
+        await conn.execute(
+            f"""UPDATE orders SET business_date = $2::date, created_at = {local},
+                       completed_at = (($2::date + '21:30'::interval)::timestamp AT TIME ZONE (SELECT timezone FROM settings))
+                WHERE id = $1""",
+            late, date.fromisoformat(day), "19:10",
+        )
+        # Created 10 minutes before the business day ended, paid 10 minutes after.
+        await conn.execute(
+            """UPDATE orders SET business_date = $2::date, created_at = bday_start($2::date + 1) - interval '10 minutes',
+                       completed_at = bday_start($2::date + 1) + interval '10 minutes' WHERE id = $1""",
+            after_day, date.fromisoformat(day),
+        )
+        await conn.execute(f"UPDATE orders SET business_date = $2::date, created_at = {local} WHERE id = $1",
+                           running, date.fromisoformat(day), "20:05")
+
+    d = (await client.get("/reports/dashboard", headers=auth, params={"businessDate": day})).json()
+    by_hour = {h["hour"]: h for h in d["hourly"]}
+    assert (by_hour[19]["orders"], by_hour[19]["revenue"], by_hour[19]["paidOrders"]) == (1, 0, 0)
+    assert (by_hour[20]["orders"], by_hour[20]["revenue"], by_hour[20]["paidOrders"]) == (1, 0, 0)
+    assert (by_hour[21]["orders"], by_hour[21]["revenue"], by_hour[21]["paidOrders"]) == (0, 2000, 1)
+    last = d["hourly"][23]
+    assert last["slot"] == 23 and last["revenue"] == 2000 and last["paidOrders"] == 1 and last["orders"] == 1
+    t = d["totals"]
+    assert sum(h["revenue"] for h in d["hourly"]) == t["revenue"] == 4000
+    assert sum(h["paidOrders"] for h in d["hourly"]) == t["completed"] == 2
+    assert sum(h["orders"] for h in d["hourly"]) == t["orders"] == 3

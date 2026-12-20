@@ -127,18 +127,32 @@ WITH
     {_grouped_ctes("dli", "status <> 'cancelled'")},
     {_orders_cte("pord", '''o.business_date = $1::date - 1
                  AND (NOT (SELECT is_today FROM cfg) OR o.created_at <= (SELECT cutoff FROM cfg))''')},
+    -- `orders`: orders started in the hour (created_at, any status).
+    -- `revenue` / `paidOrders`: money in by the hour it was paid (completed_at),
+    -- so the 24 slots add up to totals.revenue / totals.completed. An order
+    -- paid after its business day ended counts in the last slot.
     hourly AS (
         SELECT s.slot,
                (s.slot + cfg.day_start_hour) % 24 AS hour,
-               coalesce(h.revenue, 0) AS revenue,
-               coalesce(h.orders, 0) AS orders
+               coalesce(p.revenue, 0) AS revenue,
+               coalesce(h.orders, 0) AS orders,
+               coalesce(p.paid_orders, 0) AS paid_orders
         FROM cfg CROSS JOIN generate_series(0, 23) AS s(slot)
         LEFT JOIN (
             SELECT ((extract(hour FROM d.created_at AT TIME ZONE c.timezone)::int - c.day_start_hour + 24) % 24) AS slot,
-                   count(*) AS orders,
-                   sum(d.total) FILTER (WHERE d.status = 'completed') AS revenue
+                   count(*) AS orders
             FROM dord d CROSS JOIN cfg c GROUP BY 1
         ) h ON h.slot = s.slot
+        LEFT JOIN (
+            SELECT CASE WHEN bdate(d.completed_at) > d.business_date THEN 23
+                        ELSE (extract(hour FROM d.completed_at AT TIME ZONE c.timezone)::int - c.day_start_hour + 24) % 24
+                   END AS slot,
+                   count(*) AS paid_orders,
+                   sum(d.pay_amount) AS revenue
+            FROM dord d CROSS JOIN cfg c
+            WHERE d.status = 'completed' AND d.payment_status = 'paid'
+            GROUP BY 1
+        ) p ON p.slot = s.slot
     )
 SELECT json_build_object(
     'businessDate', $1::date,
@@ -146,13 +160,15 @@ SELECT json_build_object(
     -- On the live day compare with yesterday up to this time of day: orders
     -- created by now-24h, revenue only from payments completed by then.
     'previous', {_totals("pord", " AND (NOT (SELECT is_today FROM cfg) OR completed_at <= (SELECT cutoff FROM cfg))")},
-    'hourly', (SELECT json_agg(json_build_object('slot', slot, 'hour', hour, 'revenue', revenue, 'orders', orders)
-                               ORDER BY slot) FROM hourly),
+    'hourly', (SELECT json_agg(json_build_object('slot', slot, 'hour', hour, 'revenue', revenue, 'orders', orders,
+                                                 'paidOrders', paid_orders) ORDER BY slot) FROM hourly),
     'popular', json_build_object(
         'food', {_ranked("grp", "category = 'food'", TOP)},
         'beverage', {_ranked("grp", "category = 'beverage'", TOP)},
         'flavors', {_ranked("flv", "TRUE", TOP)},
-        'combos', {_ranked("grp", _COMBO, TOP)}
+        'combos', {_ranked("grp", _COMBO, TOP)},
+        -- Every shisha by the flavors it was ordered with, single or mixed.
+        'shisha', {_ranked("grp", "category = 'shisha'", TOP)}
     ),
     'runningOrders', {_running_docs("TRUE")}
 )

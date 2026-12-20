@@ -191,6 +191,7 @@ interface MenuItem {
   description: string | null;
   basePrice: number;         // shisha flavors: the current price of their type (read-only)
   shishaTier: ShishaTierId | null;  // shisha flavors: "normal" or "premium"; food and drinks: null
+  section: string | null;    // food and drinks: "Pizza", "Desi BBQ", ...; shisha flavors: always null
   available: boolean;
   imageUrl: string | null;
   createdAt: string;
@@ -271,7 +272,7 @@ interface AuditEvent {
 }
 ```
 
-Report types (`Totals`, `RankedEntry`, `DashboardData`, `RangeReport`, `ClosingReport`, `PriceAdjustment`, `CustomerReport`, `HourBucket`, `DaySeriesPoint`) are exactly as in the frontend's `src/lib/types.ts`.
+Report types (`Totals`, `RankedEntry`, `DashboardData` (with `popular.shisha`, see 12), `RangeReport`, `ClosingReport`, `PriceAdjustment`, `CustomerReport`, `HourBucket` (with `paidOrders`, see 12), `DaySeriesPoint`) are exactly as in the frontend's `src/lib/types.ts`.
 
 ---
 
@@ -374,7 +375,7 @@ Single role: any signed-in user can manage accounts.
 | --- | --- | --- | --- |
 | GET | `/menu/categories` | | `MenuCategory[]` (food, beverage, shisha) |
 | GET | `/menu/items` | | `MenuItem[]`: **all** items, including unavailable ones, by category then name |
-| POST | `/menu/items` | `{ categoryId, name, description?, basePrice, shishaTier?, available, imageUrl? }` | **201** `MenuItem` |
+| POST | `/menu/items` | `{ categoryId, name, description?, basePrice, shishaTier?, section?, available, imageUrl? }` | **201** `MenuItem` |
 | PATCH | `/menu/items/:id` | any subset of the create fields | `MenuItem` |
 | GET | `/menu/shisha-tiers` | | `ShishaTier[]`: Normal first, then Premium |
 | PATCH | `/menu/shisha-tiers/:id` | `{ name?, price? }` | `ShishaTier` |
@@ -382,6 +383,18 @@ Single role: any signed-in user can manage accounts.
 - `basePrice` > 0 for food and drinks. `imageUrl` must be `http(s)://...`; send `null` to clear it.
 - Toggle availability with `{ "available": false }`. Items are never deleted.
 - A price change affects **new** order lines only.
+
+### Sections
+
+Food and drinks can be grouped into **sections** ("Pizza", "Burgers and sandwiches", "Shakes"). `section` is free text: staff create a section by typing a new name, and there is no endpoint for sections. Build the list from `GET /menu/items`.
+
+- `GET /menu/items` returns `section` on every item. It's `null` when an item has none.
+- `POST` and `PATCH /menu/items` accept `section`. It is trimmed and inner whitespace is collapsed (`"  Thin   crust "` → `"Thin crust"`). Empty after trimming, or `null`, means no section.
+- At most 40 characters, otherwise **422** `Section can be up to 40 characters` (`fields.section`).
+- Stored as sent, with no case normalisation: `"pizza"` and `"Pizza"` are stored as two different values.
+- Shisha flavors never have a section: `section` sent for a flavor is ignored, and moving an item into `shisha` clears it.
+- A change writes `menu.updated`: `"section: Pizza"` → `"section: Desserts"` (`"section: none"` when cleared).
+- **Existing menu:** every seeded food and drink item got the text before the first comma of its `description` as its section (`"Desi BBQ, 6 pieces"` → `"Desi BBQ"`, `"Breakfast"` → `"Breakfast"`). Descriptions are unchanged.
 
 ### Shisha: priced by type
 
@@ -633,8 +646,24 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 
 - **Dashboard:**
   - `previous` is yesterday *up to the same time of day* when `businessDate` is today, otherwise the full previous day.
-  - `hourly` always has 24 entries (slot 0 is the day start).
+  - `hourly` always has 24 entries (slot 0 is the day start). Each entry is a `HourBucket`:
+
+    ```ts
+    interface HourBucket {
+      slot: number;        // 0..23 from the day start
+      hour: number;        // clock hour, 0..23
+      revenue: number;     // totals of completed orders paid in this hour (by completedAt)
+      orders: number;      // orders started in this hour (by createdAt), any status
+      paidOrders: number;  // completed orders paid in this hour: the ones `revenue` comes from
+    }
+    ```
+
+    - Money is shown by **when it was paid**: a table that opens at 19:10 and pays Rs 2,000 at 21:30 adds `orders: 1` to the 19:00 entry and `revenue: 2000, paidOrders: 1` to the 21:00 entry.
+    - An order paid after its business day ended (created 03:50, paid 04:10) counts in slot **23**.
+    - So `sum(hourly[].revenue) == totals.revenue`, `sum(hourly[].paidOrders) == totals.completed` and `sum(hourly[].orders) == totals.orders`.
   - `popular` is the top 6 per list, counting running and completed orders.
+  - `popular.shisha` ranks **every shisha by the flavors it was ordered with**, single or mixed (`"Mint"` and `"Mint + Paan"` are separate entries). Lines are grouped by `comboKey`, the same as `items.shisha` in the range and closing reports. `label` is the line name, `quantity` the shishas sold, `sales` the line totals, ordered by quantity then sales.
+  - `popular.flavors` (each flavor counted separately) and `popular.combos` (mixed shishas only) are still returned, unchanged.
   - `runningOrders` lists every running order from any day, oldest first.
   - Safe to poll every 60 seconds.
 - **Range:**
@@ -665,6 +694,9 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 | Order customer and table | set only on create | `PATCH /orders/:id` changes them on a running order | Use it from the order page |
 | Empty orders | cancel keeps them in history | `DELETE /orders/:id` discards a running order with no items (204) | Use it for **Cancel** on an empty ticket |
 | Audit types | | adds `order.updated`, `order.discarded` | Add labels for them in the activity views |
+| Menu sections | printed section inside `description` | `MenuItem.section` (food and drinks; `null` for flavors), accepted on create and update | Read `section`; drop the description fallback |
+| Dashboard hourly | `revenue` by the hour the order was created | `revenue` by the hour it was **paid**; adds `paidOrders` | Show the "from N paid orders" line and the "by when it was paid" subtitle |
+| Dashboard shisha | `popular.flavors` / `popular.combos` | adds `popular.shisha`: every shisha by its flavors, single or mixed | Read `popular.shisha`; drop the `flavors` fallback |
 
 ---
 
