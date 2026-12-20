@@ -1,10 +1,13 @@
 """End-to-end checks of the contract in docs/backend-api.md against a real Postgres."""
 
+import re
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
+import asyncpg
 import pytest
 
-from .conftest import PASSWORD, bearer, login
+from .conftest import PASSWORD, TEST_DB, bearer, login
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -668,7 +671,7 @@ async def test_menu_sections(client, auth):
     items = (await client.get("/menu/items", headers=auth)).json()
     assert all("section" in i for i in items)
     assert all(i["section"] is None for i in items if i["categoryId"] == "shisha")
-    # 6. Backfilled from the printed description.
+    # 6. Seeded items carry the printed menu's section (0006, corrected by 0007).
     tikka = next(i for i in items if i["id"] == "itm_fish_tikka")
     assert tikka["section"] == "Desi BBQ" and tikka["description"] == "Desi BBQ, 8-9 pieces"
     assert next(i for i in items if i["id"] == "itm_cheese_omelette")["section"] == "Breakfast"
@@ -711,6 +714,37 @@ async def test_menu_sections(client, auth):
     # Moving an item into shisha clears its section.
     r = await client.patch(f"/menu/items/{pid}", headers=auth, json={"categoryId": "shisha", "shishaTier": "normal"})
     assert r.status_code == 200 and r.json()["section"] is None
+
+
+async def test_seeded_menu_sections(client, auth):
+    """0007: every seeded item has one of the printed menu's 18 sections, and
+    re-running it fixes only sections still holding 0006's guess."""
+    sql = (Path(__file__).resolve().parent.parent / "migrations" / "0007_fix_menu_sections.sql").read_text(encoding="utf-8")
+    seeded = dict(re.findall(r"\('(itm_[a-z0-9_]+)', '([^']+)'\)", sql))
+    assert len(seeded) == 189
+
+    items = {i["id"]: i for i in (await client.get("/menu/items", headers=auth)).json()}
+    assert {i: items[i]["section"] for i in seeded} == seeded
+    assert len(set(seeded.values())) == 18
+    assert items["itm_fish_and_chips"]["section"] == "Fish"
+    assert items["itm_bbq_platter"]["section"] == "Desi BBQ"
+    assert items["itm_naan"]["section"] == "Sides"
+
+    # A staff edit survives a re-run; a section still holding 0006's guess is fixed.
+    r = await client.patch("/menu/items/itm_coke", headers=auth, json={"section": "Soft drinks"})
+    assert r.json()["section"] == "Soft drinks"
+    conn = await asyncpg.connect(TEST_DB)
+    try:
+        await conn.execute(
+            "UPDATE menu_items SET section = left(split_part(description, ',', 1), 40) WHERE id = 'itm_fish_and_chips'"
+        )
+        await conn.execute(sql)
+    finally:
+        await conn.close()
+    items = {i["id"]: i for i in (await client.get("/menu/items", headers=auth)).json()}
+    assert items["itm_coke"]["section"] == "Soft drinks"
+    assert items["itm_fish_and_chips"]["section"] == "Fish"
+    await client.patch("/menu/items/itm_coke", headers=auth, json={"section": "Drinks"})
 
 
 async def test_dashboard_shisha_ranking(client, auth):

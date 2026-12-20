@@ -406,7 +406,9 @@ Food and drinks can be grouped into **sections** ("Pizza", "Burgers and sandwich
 - Stored as sent, with no case normalisation: `"pizza"` and `"Pizza"` are stored as two different values.
 - Shisha flavors never have a section: `section` sent for a flavor is ignored, and moving an item into `shisha` clears it.
 - A change writes `menu.updated`: `"section: Pizza"` → `"section: Desserts"` (`"section: none"` when cleared).
-- **Existing menu:** every seeded food and drink item got the text before the first comma of its `description` as its section (`"Desi BBQ, 6 pieces"` → `"Desi BBQ"`, `"Breakfast"` → `"Breakfast"`). Descriptions are unchanged.
+- **Existing menu:** every seeded food and drink item (189) is in one of the printed menu's 18 sections: Breakfast, Soups, Starters, Fish, Burgers, Sandwiches, Chinese, Pasta, Desi, Desi BBQ, Rice, Sides, Steaks, Pizza, Drinks, Mocktails, Shakes, Hot drinks. Descriptions are unchanged.
+  - Migration `0007_fix_menu_sections.sql` sets these by item id. It replaces the first try (0006), which used the text before the first comma of the description and so gave most items their dish description as a section (`"3 pieces fried fish with cocktail and ta"`).
+  - 0007 only changes a section that still holds 0006's value, so a section staff edited in the app is kept. Items added in the app are not touched.
 
 ### Shisha: priced by type
 
@@ -768,7 +770,7 @@ if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [fil
 | Order customer and table | set only on create | `PATCH /orders/:id` changes them on a running order | Use it from the order page |
 | Empty orders | cancel keeps them in history | `DELETE /orders/:id` discards a running order with no items (204) | Use it for **Cancel** on an empty ticket |
 | Audit types | | adds `order.updated`, `order.discarded` | Add labels for them in the activity views |
-| Menu sections | printed section inside `description` | `MenuItem.section` (food and drinks; `null` for flavors), accepted on create and update | Read `section`; drop the description fallback |
+| Menu sections | printed section inside `description` | `MenuItem.section` (food and drinks; `null` for flavors), accepted on create and update. Seeded items use the printed menu's 18 sections (migration 0007, request 4) | Read `section`; drop the description fallback |
 | Dashboard hourly | `revenue` by the hour the order was created | `revenue` by the hour it was **paid**; adds `paidOrders` | Show the "from N paid orders" line and the "by when it was paid" subtitle |
 | Dashboard shisha | `popular.flavors` / `popular.combos` | adds `popular.shisha`: every shisha by its flavors, single or mixed | Read `popular.shisha`; drop the `flavors` fallback |
 | Exports | CSV / XLSX built in the browser | `GET /exports/:report?format=pdf\|xlsx`: designed files from the server; `Content-Disposition` exposed via CORS | Download or share the returned file; remove CSV |

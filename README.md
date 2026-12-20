@@ -58,14 +58,14 @@ app/
 migrations/        numbered .sql files (0002 = the restaurant menu)
 tests/             end-to-end tests against a real Postgres (frosty_test)
 scripts/bench.py   latency check against a running server
-scripts/gen_menu_migration.py   source for migrations/0002_frosty_menu.sql
+scripts/gen_menu_migration.py   source for migrations/0002_frosty_menu.sql (items) and 0007 (sections)
 ```
 
 ## Menu seed
 
 `migrations/0002_frosty_menu.sql` loads the restaurant's printed menu (189 items) on every new database, as part of `python -m app.migrate` (the Docker image runs this on start). Like every migration it runs once per database, so price or availability changes made later in Menu Management are never overwritten. Items have fixed ids (`itm_chicken_karahi_half`) and the insert skips ids that already exist.
 
-The readable source is `scripts/gen_menu_migration.py`. Items printed with several prices are one menu item per price: `Chicken Karahi (Half)` / `(Full)`, `Pepper Steak (Chicken)` / `(Beef)`, `Margherita Pizza (7")` / `(10")` / `(12")`. To ship a menu change to every server, put it in a new migration (`0003_...`) rather than editing 0002, which has already run.
+The readable source is `scripts/gen_menu_migration.py`. Items printed with several prices are one menu item per price: `Chicken Karahi (Half)` / `(Full)`, `Pepper Steak (Chicken)` / `(Beef)`, `Margherita Pizza (7")` / `(10")` / `(12")`. To ship a menu change to every server, put it in a new migration (`0003_...`) rather than editing 0002, which has already run. Sections come from the script's `section("Pizza")` calls and are set by `0007_fix_menu_sections.sql`; the script writes both files.
 
 ## Authentication
 

@@ -1,6 +1,11 @@
-"""Generates migrations/0002_frosty_menu.sql from the restaurant's printed menu.
+"""Generates the menu migrations from the restaurant's printed menu:
 
-The migration is what runs on deploy; this file is the readable source for it.
+- migrations/0002_frosty_menu.sql: the items.
+- migrations/0007_fix_menu_sections.sql: each item's section (the menu's
+  headings). The `section` column only exists from 0006, so sections are a
+  separate migration rather than part of 0002.
+
+The migrations are what run on deploy; this file is the readable source for them.
 Edit MENU here and regenerate only for a *new* migration number: migrations
 that already ran on a server are never re-run, so later menu changes belong
 in the app (Menu Management) or a new migration.
@@ -11,12 +16,20 @@ in the app (Menu Management) or a new migration.
 import re
 from pathlib import Path
 
-# (category, name, price, description)
-MENU: list[tuple[str, str, int, str | None]] = []
+# (category, name, price, description, section)
+MENU: list[tuple[str, str, int, str | None, str]] = []
+SECTION = ""
+
+
+def section(name: str) -> None:
+    """Start a section of the printed menu: every item added after it belongs to it."""
+    global SECTION
+    SECTION = name
 
 
 def add(category: str, name: str, price: int, description: str | None = None) -> None:
-    MENU.append((category, name, price, description))
+    assert SECTION, "call section() before adding items"
+    MENU.append((category, name, price, description, SECTION))
 
 
 def sized(category: str, name: str, prices: dict[str, int], description: str | None = None) -> None:
@@ -26,17 +39,17 @@ def sized(category: str, name: str, prices: dict[str, int], description: str | N
 
 F, B = "food", "beverage"
 
-# ---- Breakfast
+section("Breakfast")
 for n, p in [("Cheese Omelette", 595), ("Mushroom Omelette", 550), ("Pakistani Omelette", 499),
              ("Mushroom Toast", 600), ("French Toast", 550), ("Egg Sandwich", 500)]:
     add(F, n, p, "Breakfast")
 
-# ---- Soup
+section("Soups")
 add(F, "Chicken Corn Soup", 500, "Minced chicken and corn")
 add(F, "Hot & Sour Soup", 500, "Spicy soup with minced chicken and vegetables")
 add(F, "Cream of Mushroom Soup", 550, "Mushroom, chicken, celery and onion with cream and herbs")
 
-# ---- Starters
+section("Starters")
 add(F, "Chicken Nachos", 1050, "Tortillas topped with jalapeño cheese sauce, black olives, jalapeño salsa and sour cream")
 add(F, "Stuffed Chicken Strips", 1050, "Fried chicken tenders stuffed with cheese and mushroom, honey mustard sauce")
 add(F, "Chicken Quesadillas", 1050, "Charcoal-grilled tortillas with mozzarella, roast chicken and tomato, jalapeño salsa and sour cream")
@@ -51,11 +64,11 @@ add(F, "Garlic Bread", 700)
 add(F, "Cheesy Garlic Bread", 800)
 add(F, "Calzone", 900)
 
-# ---- Fish
+section("Fish")
 add(F, "Fish & Chips", 2400, "3 pieces fried fish with cocktail and tartar sauce, sautéed vegetables and fries")
 add(F, "Grilled Fish Steak", 2800, "Grilled fish with special sauce, fries and sautéed vegetables")
 
-# ---- Burgers (served with fries & coleslaw)
+section("Burgers")  # (served with fries & coleslaw)
 BURGER = "Served with fries & coleslaw. "
 add(F, "Charcoal Burger", 1050, BURGER + "Chicken breast with jalapeños, melted cheese and house dressing")
 add(F, "Stuffed Burger", 1200, BURGER + "Boneless chicken breast stuffed with cheese and herbs")
@@ -70,7 +83,7 @@ add(F, "Crispy Fish Burger", 1250, BURGER + "Fried fish fillet with tartar sauce
 add(F, "Grilled Fish Burger", 1250, BURGER + "Marinated grilled fish with chef's special sauce, cheese and salad")
 add(F, "Beef Burger", 1250, BURGER + "Beef patty with secret seasoning, lettuce and tomato")
 
-# ---- Sandwich (served with fries & coleslaw)
+section("Sandwiches")  # (served with fries & coleslaw)
 SANDWICH = "Served with fries & coleslaw. "
 add(F, "Club Sandwich", 1050, SANDWICH + "Grilled chicken, salami, egg, cheese, lettuce, tomato, onion, spicy garlic sauce and mayo")
 add(F, "Mushroom Sandwich", 1050, SANDWICH + "Hot garlic mushroom with mayo or hung curd and veggies")
@@ -79,7 +92,7 @@ add(F, "Salsa Cheese Sandwich", 1050, SANDWICH + "Grilled chicken breast with sa
 add(F, "BBQ Sandwich", 1050, SANDWICH.strip())
 add(F, "Crispo Sandwich", 1050, SANDWICH.strip())
 
-# ---- Chinese
+section("Chinese")
 WITH_SIDE = "served with your choice of noodles, rice or fries"
 add(F, "Chicken Chilli Dry", 1350, f"Boneless chicken with fresh green chilli, {WITH_SIDE}")
 add(F, "Chicken Shashlik", 1250, f"Chicken breast marinated in special spices, {WITH_SIDE}")
@@ -89,19 +102,19 @@ add(F, "Chicken Chowmein", 1250, "Noodles with chicken, cabbage, carrot, capsicu
 add(F, "Beef Chilli Dry", 1500, f"Boneless beef with fresh green chilli, {WITH_SIDE}")
 add(F, "Kung Pao Chicken", 1250, "Fried chicken, carrots, capsicum and peanuts in Chinese sauce, served with garlic rice")
 
-# ---- Pasta
+section("Pasta")
 add(F, "Fettuccine Alfredo", 1150, "Chicken breast in fresh cream over pasta with parmesan sauce")
 add(F, "Spicy Fettuccine", 1150, "Pasta with marinated chicken strips in a spicy creamy herb sauce")
 add(F, "Penne Arrabbiata", 1150, "Penne in olive oil with garlic chicken and creamy cheese spinach sauce")
 add(F, "Macaroni Chicken & Cheese", 1150, "Chicken macaroni with capsicum, onion and cheddar sauce")
 add(F, "Chicken Supreme Pasta", 1250)
 
-# ---- Desi (half / full)
+section("Desi")  # (half / full)
 sized(F, "Chicken Karahi", {"Half": 1600, "Full": 3200}, "Desi")
 for n in ["Chicken Boneless", "White Handi", "Chicken Hara Masala", "Achari Handi"]:
     sized(F, n, {"Half": 1700, "Full": 3300}, "Desi")
 
-# ---- Desi BBQ
+section("Desi BBQ")
 add(F, "Fish Haryali Tikka", 2600, "Desi BBQ, 8-9 pieces")
 add(F, "Fish Tikka", 2600, "Desi BBQ, 8-9 pieces")
 add(F, "Chicken Malai Boti", 1350, "Desi BBQ, 9-10 pieces")
@@ -115,17 +128,17 @@ add(F, "Chicken Cheese Kabab", 1450, "Desi BBQ, 6 pieces")
 add(F, "Chicken Kastoori Kabab", 1500, "Desi BBQ, 6 pieces")
 add(F, "BBQ Platter", 6500, "4 each: chicken boti, malai boti, green boti, gola kabab and wings, with fried rice")
 
-# ---- Rice
+section("Rice")
 add(F, "Chicken Fried Rice", 750)
 add(F, "Egg Fried Rice", 650)
 add(F, "Vegetable Fried Rice", 650)
 
-# ---- Side order
+section("Sides")
 for n, p in [("Naan", 160), ("Roti", 160), ("Salad", 300), ("Buffalo Sauce", 260),
              ("Honey Mustard Sauce", 260), ("Garlic Sauce", 250), ("Raita", 250), ("Coleslaw", 250)]:
     add(F, n, p, "Side order")
 
-# ---- Steaks (chicken / beef)
+section("Steaks")  # (chicken / beef)
 STEAK = "served with your choice of side order and mixed vegetables"
 steaks = [
     ("Tarragon Steak", "Tender chicken in double tarragon sauce with fries or mashed potatoes"),
@@ -144,7 +157,7 @@ for n, d in steaks:
 add(F, "Chicken Supreme Steak", 2400, "Pan-fried chicken breast with black olives, capsicum and mushroom cream cheese")
 add(F, "Stuffed Chicken Steak", 2400, f"Crumbed chicken breast stuffed with mushroom cream cheese, {STEAK}")
 
-# ---- Pizza (7" / 10" / 12")
+section("Pizza")  # (7" / 10" / 12")
 def pizza(name: str, prices: tuple[int | None, int, int], description: str | None = None) -> None:
     sized(F, name, {s: p for s, p in zip(('7"', '10"', '12"'), prices) if p}, description)
 
@@ -171,18 +184,18 @@ pizza("Sweet Pizza", regular)
 for extra in ["Extra Cheese", "Extra Meat", "Extra Veggies"]:
     pizza(extra, (120, 200, 260), "Pizza topping")
 
-# ---- Drinks
+section("Drinks")
 for n, p in [("Coke", 300), ("Sprite", 300), ("Fanta", 300), ("Mountain Dew", 300),
              ("Sting", 350), ("Red Bull", 900), ("Water", 100)]:
     add(B, n, p)
-# ---- Mocktails
+section("Mocktails")
 for n, p in [("Margarita Mocktail", 550), ("Lemonade", 500), ("Fuzzy Lemonade", 600),
              ("Pink Lady", 650), ("Wake Up Call", 1050)]:
     add(B, n, p, "Mocktail")
-# ---- Shakes
+section("Shakes")
 for n in ["Strawberry", "Snickers", "Bounty", "Mars", "Oreo", "KitKat"]:
     add(B, f"{n} Shake", 900)
-# ---- Hot drinks
+section("Hot drinks")
 for n, p in [("Desi Tea", 350), ("Cardamom Tea", 350), ("Karak Tea", 350), ("Green Tea", 180)]:
     add(B, n, p, "Hot drink")
 
@@ -197,11 +210,11 @@ def q(v: str | None) -> str:
 
 
 def main() -> None:
-    ids = [f"itm_{slug(n)}" for _, n, _, _ in MENU]
+    ids = [f"itm_{slug(n)}" for _, n, *_ in MENU]
     dupes = {i for i in ids if ids.count(i) > 1}
     assert not dupes, dupes
     rows = ",\n".join(
-        f"    ({q(i)}, {q(c)}, {q(n)}, {q(d)}, {p})" for i, (c, n, p, d) in zip(ids, MENU)
+        f"    ({q(i)}, {q(c)}, {q(n)}, {q(d)}, {p})" for i, (c, n, p, d, _) in zip(ids, MENU)
     )
     sql = f"""-- Frosty Terrace menu as printed (December 2026). Generated by
 -- scripts/gen_menu_migration.py; edit that file, not this one.
@@ -216,10 +229,37 @@ INSERT INTO menu_items (id, category_id, name, description, base_price) VALUES
 {rows}
 ON CONFLICT (id) DO NOTHING;
 """
-    out = Path(__file__).resolve().parent.parent / "migrations" / "0002_frosty_menu.sql"
+    migrations = Path(__file__).resolve().parent.parent / "migrations"
+    out = migrations / "0002_frosty_menu.sql"
     out.write_text(sql, encoding="utf-8")
     food = sum(1 for c, *_ in MENU if c == F)
     print(f"wrote {out.name}: {len(MENU)} items ({food} food, {len(MENU) - food} beverage)")
+
+    values = ",\n".join(f"    ({q(i)}, {q(sec)})" for i, (*_, sec) in zip(ids, MENU))
+    fix = f"""-- Menu sections as printed (the menu's headings). Generated by
+-- scripts/gen_menu_migration.py; edit that file, not this one.
+--
+-- 0006 filled `section` with the text before the first comma of each
+-- description. That is a section only for Breakfast; for the rest it is the
+-- dish description ("3 pieces fried fish with cocktail and ta"). This sets
+-- every seeded item's section by id instead.
+--
+-- Only rewrites a section that still holds what 0006 derived, so a section
+-- staff changed in the app is kept. Items added in the app are not touched.
+
+UPDATE menu_items AS m
+SET section = v.section, updated_at = now()
+FROM (VALUES
+{values}
+) AS v(id, section)
+WHERE m.id = v.id
+  AND m.category_id <> 'shisha'
+  AND m.section IS NOT DISTINCT FROM
+      nullif(left(btrim(regexp_replace(split_part(m.description, ',', 1), '\\s+', ' ', 'g')), 40), '');
+"""
+    out = migrations / "0007_fix_menu_sections.sql"
+    out.write_text(fix, encoding="utf-8")
+    print(f"wrote {out.name}: {len({sec for *_, sec in MENU})} sections")
 
 
 if __name__ == "__main__":
