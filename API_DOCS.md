@@ -2,7 +2,7 @@
 
 **Version:** v1 · **For:** frontend integration · **Backend:** FastAPI + Postgres
 
-This is the contract the live backend implements. It follows the frontend's `docs/backend-api.md`. Where they differ, this document is the source of truth; the differences are listed in [section 13](#13-changes-from-docsbackend-apimd).
+This is the contract the live backend implements. It follows the frontend's `docs/backend-api.md`. Where they differ, this document is the source of truth; the differences are listed in [section 14](#14-changes-from-docsbackend-apimd).
 
 Interactive reference (try requests in the browser): `{BASE_URL}/docs`
 
@@ -22,8 +22,9 @@ Interactive reference (try requests in the browser): `{BASE_URL}/docs`
 10. [Orders](#10-orders)
 11. [Audit log](#11-audit-log)
 12. [Reports](#12-reports)
-13. [Changes from docs/backend-api.md](#13-changes-from-docsbackend-apimd)
-14. [Endpoint summary](#14-endpoint-summary)
+13. [Exports (PDF and Excel)](#13-exports-pdf-and-excel)
+14. [Changes from docs/backend-api.md](#14-changes-from-docsbackend-apimd)
+15. [Endpoint summary](#15-endpoint-summary)
 
 ---
 
@@ -37,7 +38,7 @@ Interactive reference (try requests in the browser): `{BASE_URL}/docs`
 Also set `NEXT_PUBLIC_API_MODE=http`.
 
 - All paths below are relative to the base URL, which already ends in `/api/v1`.
-- CORS is open to **any origin**. Allowed methods: `GET, POST, PATCH, DELETE`. Allowed headers: `Authorization`, `Content-Type`, `Idempotency-Key`.
+- CORS is open to **any origin**. Allowed methods: `GET, POST, PATCH, DELETE`. Allowed headers: `Authorization`, `Content-Type`, `Idempotency-Key`. Exposed response header: `Content-Disposition` (so the browser can read an export's file name).
 - Health check (no auth): `GET /health` returns `{"status": "ok"}`; `HEAD /health` returns 200 with no body (for uptime monitors).
 
 > **Render free plan:** the service sleeps after about 15 minutes idle, and the first request after that can take 30–60 seconds. Paid plans stay awake.
@@ -381,8 +382,19 @@ Single role: any signed-in user can manage accounts.
 | PATCH | `/menu/shisha-tiers/:id` | `{ name?, price? }` | `ShishaTier` |
 
 - `basePrice` > 0 for food and drinks. `imageUrl` must be `http(s)://...`; send `null` to clear it.
-- Toggle availability with `{ "available": false }`. Items are never deleted.
+- Toggle availability with `{ "available": false }`. Items are never deleted: "removing" an item from the menu means marking it unavailable.
 - A price change affects **new** order lines only.
+
+### Menu changes never rewrite orders
+
+Each order line keeps its own copy of the item as it was when the line was added: `name`, `basePrice`, `unitPrice`, `shishaTier` and the shisha `flavors` names. Totals and payments are stored on the order. So when an item is renamed, repriced or marked unavailable, or a shisha type's price changes:
+
+- **Completed and paid orders don't change at all.** `GET /orders/:id` returns exactly what was billed, with the old names and old prices. Reports for past days keep the same totals.
+- **Cancelled orders** don't change either.
+- **Running orders** keep the price each line was added at. Staff can still change the quantity or price of those lines, even if the item is now unavailable.
+- **New lines** use the current menu. An unavailable item can't be added (**422** `<name> is marked unavailable`). Adding an item whose price has changed makes a separate line at the new price instead of merging with the old one.
+
+When a bill is reprinted, use the order's own `items` (not the menu) for names and prices.
 
 ### Sections
 
@@ -677,7 +689,69 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 
 ---
 
-## 13. Changes from docs/backend-api.md
+## 13. Exports (PDF and Excel)
+
+Every report and list can be downloaded as a designed file in the app's style: the Frosty Terrace mark, an ember accent, dark table headers, KPI tiles, charts, totals rows, and "Page x of y" footers. **CSV is gone**; build every export from this endpoint.
+
+### `GET /exports/:report`
+
+Returns the file itself (not JSON), with:
+
+- `Content-Type`: `application/pdf` or `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`
+- `Content-Disposition: attachment; filename="frosty-terrace_summary_2026-12-14_to_2026-12-20.pdf"; filename*=UTF-8''...`
+- `Cache-Control: no-store`
+
+Errors are the usual JSON (`422`, `401`), so check `res.ok` before reading the body as a blob.
+
+| Query | Values | Default | Notes |
+| --- | --- | --- | --- |
+| `format` | `pdf`, `xlsx` | `pdf` | |
+| `from`, `to` | business dates `YYYY-MM-DD` | | Send both or neither (`422 "Send both from and to, or neither"`). Same limits as `/reports/range`. |
+| `businessDate` | `YYYY-MM-DD` | | `closing` only. Falls back to `to`. |
+| `status`, `method`, `search` | as `GET /orders` | `all`, `all`, none | `orders` only |
+| `search`, `type`, `types`, `orderId` | as `GET /audit` | | `audit` only |
+
+| `:report` | Needs | Contents |
+| --- | --- | --- |
+| `summary` | `from`, `to` | KPIs compared with the previous period, daily sales chart and table, top food, drinks and shisha, customers, price adjustments (largest first). In the PDF each list shows its top 25; the Excel file has every row. |
+| `closing` | `businessDate` | One business day: day bounds, KPIs, running-orders warning and list, items, price adjustments |
+| `daily-sales` | `from`, `to` | Revenue, orders, cash, online and cash share per day, with a chart |
+| `monthly-revenue` | `from`, `to` | The same, grouped by month |
+| `item-sales` | `from`, `to` | Every food, drink and shisha sold, quantity, sales and share |
+| `shisha` | `from`, `to` | Every shisha by its flavors (single or mixed), plus flavor popularity |
+| `payments` | `from`, `to` | Cash and online per day |
+| `adjustments` | `from`, `to` | Lines sold at a price different from the menu, with the net |
+| `customers` | `from`, `to` | Every registered customer: visits in the period and all time, last visit, customer since |
+| `orders` | optional | Order history: opened and closed times, customer or table, status, payment method, items, total, cancellation reason; the title follows `status`. Without dates: every order matching the filters. |
+| `audit` | optional | Audit log with readable labels, who and when |
+
+A range report without dates returns `422 "Choose a date range"`; `closing` without a date returns `422 "Choose a business date"`.
+
+Notes:
+
+- **Excel**: one sheet per section, numbers stored as numbers with currency formats, totals rows, native charts, filters and frozen headers on list sheets, set up to print on A4.
+- **PDF**: A4, landscape for wide tables. The table header repeats on every page. Long lists stop at 2,000 rows with a note; the Excel file always has every row.
+- Dates and times use the business time zone and business dates, the same as `/reports`.
+- The PDF uses the standard Helvetica font, so characters outside Western European scripts (for example Urdu names) print as `?`. Excel keeps them.
+- Files are built in memory on each request; nothing is stored or linked publicly. Example timings on 10,000 orders: summary PDF about 0.5 s, 5-day order history PDF about 3 s.
+
+Frontend usage (as built in the app):
+
+```ts
+const res = await fetch(`${BASE}/exports/summary?format=pdf&from=2026-12-14&to=2026-12-20`, {
+  headers: { Authorization: `Bearer ${token}` },
+});
+if (!res.ok) throw await toError(res);
+const blob = await res.blob();
+const name = /filename\*=UTF-8''([^;]+)/.exec(res.headers.get("Content-Disposition") ?? "")?.[1];
+// Share the file itself (WhatsApp is in the share sheet), or download it:
+const file = new File([blob], decodeURIComponent(name!), { type: blob.type });
+if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], text: "Frosty Terrace: Sales summary" });
+```
+
+---
+
+## 14. Changes from docs/backend-api.md
 
 | Topic | Before | Now | Action in the frontend |
 | --- | --- | --- | --- |
@@ -697,10 +771,11 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 | Menu sections | printed section inside `description` | `MenuItem.section` (food and drinks; `null` for flavors), accepted on create and update | Read `section`; drop the description fallback |
 | Dashboard hourly | `revenue` by the hour the order was created | `revenue` by the hour it was **paid**; adds `paidOrders` | Show the "from N paid orders" line and the "by when it was paid" subtitle |
 | Dashboard shisha | `popular.flavors` / `popular.combos` | adds `popular.shisha`: every shisha by its flavors, single or mixed | Read `popular.shisha`; drop the `flavors` fallback |
+| Exports | CSV / XLSX built in the browser | `GET /exports/:report?format=pdf\|xlsx`: designed files from the server; `Content-Disposition` exposed via CORS | Download or share the returned file; remove CSV |
 
 ---
 
-## 14. Endpoint summary
+## 15. Endpoint summary
 
 | Method | Path | Auth | Returns |
 | --- | --- | --- | --- |
@@ -739,3 +814,4 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
 | GET | `/reports/dashboard` | yes | `DashboardData` |
 | GET | `/reports/range` | yes | `RangeReport` |
 | GET | `/reports/closing` | yes | `ClosingReport` |
+| GET | `/exports/:report` | yes | PDF or Excel file |

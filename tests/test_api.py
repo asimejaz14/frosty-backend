@@ -1,6 +1,6 @@
 """End-to-end checks of the contract in docs/backend-api.md against a real Postgres."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -779,3 +779,118 @@ async def test_dashboard_hourly_by_payment_time(client, auth, menu_ids):
     assert sum(h["revenue"] for h in d["hourly"]) == t["revenue"] == 4000
     assert sum(h["paidOrders"] for h in d["hourly"]) == t["completed"] == 2
     assert sum(h["orders"] for h in d["hourly"]) == t["orders"] == 3
+
+
+# ---------------------------------------------------------------- menu changes never rewrite orders
+
+
+async def test_menu_changes_do_not_touch_existing_orders(client, auth):
+    item = await _menu(client, auth, "food", "Club Sandwich", 1000)
+    flavor = await _menu(client, auth, "shisha", "Watermelon", 0, tier="premium")
+    tier_price = next(t["price"] for t in (await client.get("/menu/shisha-tiers", headers=auth)).json() if t["id"] == "premium")
+
+    async def add(oid, body):
+        r = await client.post(f"/orders/{oid}/items", headers=auth, json=body)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    sandwich = {"kind": "menu", "menuItemId": item["id"], "quantity": 2}
+    shisha = {"kind": "shisha", "flavorIds": [flavor["id"]], "quantity": 1}
+
+    # A paid order and a running order, both with the item and the flavor at today's prices.
+    paid = (await client.post("/orders", headers=auth, json={"tableNumber": "60"})).json()
+    await add(paid["id"], sandwich)
+    o = await add(paid["id"], shisha)
+    r = await client.post(f"/orders/{paid['id']}/checkout", headers=auth,
+                          json={"method": "cash", "amountReceived": o["total"]})
+    paid_before = r.json()
+    assert paid_before["total"] == 2 * 1000 + tier_price
+    running = (await client.post("/orders", headers=auth, json={"tableNumber": "61"})).json()
+    await add(running["id"], sandwich)
+    running_before = await add(running["id"], shisha)
+    report_before = (await client.get("/reports/closing", headers=auth,
+                                      params={"businessDate": paid_before["businessDate"]})).json()
+
+    # The menu changes: new prices, new names, taken off the menu.
+    await client.patch(f"/menu/items/{item['id']}", headers=auth,
+                       json={"basePrice": 1500, "name": "Club Sandwich Deluxe", "available": False})
+    await client.patch(f"/menu/items/{flavor['id']}", headers=auth, json={"name": "Watermelon Ice"})
+    await client.patch("/menu/shisha-tiers/premium", headers=auth, json={"price": tier_price + 500})
+
+    # The paid order is exactly as it was billed: names, prices, totals and payment.
+    assert (await client.get(f"/orders/{paid['id']}", headers=auth)).json() == paid_before
+    # Reports built from it don't move either.
+    report_after = (await client.get("/reports/closing", headers=auth,
+                                     params={"businessDate": paid_before["businessDate"]})).json()
+    assert report_after["totals"] == report_before["totals"]
+
+    # A running order keeps the price its lines were added at...
+    now = (await client.get(f"/orders/{running['id']}", headers=auth)).json()
+    assert now["items"] == running_before["items"] and now["total"] == running_before["total"]
+    # ...and lines can still be changed after the item left the menu.
+    line = next(i for i in now["items"] if i["kind"] == "menu")
+    r = await client.patch(f"/orders/{running['id']}/items/{line['id']}", headers=auth, json={"quantity": 3})
+    assert r.status_code == 200
+    line = next(i for i in r.json()["items"] if i["id"] == line["id"])
+    assert (line["name"], line["unitPrice"], line["lineTotal"]) == ("Club Sandwich", 1000, 3000)
+    # New lines use the new menu: the unavailable item can't be added, the flavor comes at the new price.
+    r = await client.post(f"/orders/{running['id']}/items", headers=auth, json=sandwich)
+    assert r.status_code == 422 and r.json()["message"] == "Club Sandwich Deluxe is marked unavailable"
+    o = await add(running["id"], shisha)
+    shishas = sorted((i["unitPrice"], i["name"]) for i in o["items"] if i["kind"] == "shisha")
+    assert shishas == [(tier_price, "Watermelon"), (tier_price + 500, "Watermelon Ice")]
+
+    await client.patch("/menu/shisha-tiers/premium", headers=auth, json={"price": tier_price})
+
+
+# ---------------------------------------------------------------- exports (designed Excel and PDF)
+
+
+async def test_exports(client, auth):
+    import io
+    import os
+    from pathlib import Path
+
+    from openpyxl import load_workbook
+
+    today = (await client.get("/orders", headers=auth)).json()[0]["businessDate"]
+    week = {"from": (date.fromisoformat(today) - timedelta(days=6)).isoformat(), "to": today}
+    samples = os.environ.get("EXPORT_SAMPLES_DIR")
+    cases = [
+        ("summary", week), ("closing", {"businessDate": today}), ("daily-sales", week), ("monthly-revenue", week),
+        ("item-sales", week), ("shisha", week), ("payments", week), ("adjustments", week), ("customers", week),
+        ("orders", week), ("orders", {"status": "cancelled"}), ("audit", week), ("audit", {"types": "order.created,order.cancelled"}),
+    ]  # fmt: skip
+    for report, params in cases:
+        for fmt in ("pdf", "xlsx"):
+            r = await client.get(f"/exports/{report}", headers=auth, params={**params, "format": fmt})
+            assert r.status_code == 200, (report, fmt, r.text)
+            disposition = r.headers["content-disposition"]
+            assert disposition.startswith("attachment;") and f".{fmt}" in disposition and "frosty-terrace_" in disposition
+            if fmt == "pdf":
+                assert r.headers["content-type"] == "application/pdf" and r.content.startswith(b"%PDF")
+            else:
+                assert r.headers["content-type"].startswith("application/vnd.openxmlformats")
+                wb = load_workbook(io.BytesIO(r.content))
+                assert wb.sheetnames and wb.worksheets[0]["B3"].value  # report title
+            if samples:
+                name = disposition.split('filename="')[1].split('"')[0]
+                Path(samples, name).write_bytes(r.content)
+
+    # Excel holds real numbers that match the report endpoint.
+    rng = (await client.get("/reports/range", headers=auth, params=week)).json()
+    wb = load_workbook(io.BytesIO((await client.get("/exports/daily-sales", headers=auth, params={**week, "format": "xlsx"})).content))
+    ws = wb["Daily sales"]
+    totals = next(row for row in ws.iter_rows(values_only=True) if row[1] == "Total")
+    assert totals[2] == rng["totals"]["orders"] and totals[3] == rng["totals"]["revenue"]
+    assert sum(1 for row in ws.iter_rows(values_only=True) if isinstance(row[1], datetime)) == 7
+
+    # Errors.
+    r = await client.get("/exports/summary", headers=auth, params={"format": "pdf"})
+    assert r.status_code == 422 and r.json()["message"] == "Choose a date range"
+    r = await client.get("/exports/closing", headers=auth)
+    assert r.status_code == 422 and r.json()["message"] == "Choose a business date"
+    assert (await client.get("/exports/nope", headers=auth)).status_code == 422
+    assert (await client.get("/exports/summary", params={**week, "format": "pdf"})).status_code == 401
+    r = await client.get("/exports/audit", headers=auth, params={"type": "nope"})
+    assert r.status_code == 422

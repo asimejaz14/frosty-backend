@@ -17,7 +17,7 @@ from . import errors
 from .config import get_settings
 from .db import close_pool, open_pool, pool
 from .responses import JSON
-from .routers import audit, auth, customers, menu, orders, reports, settings, staff
+from .routers import audit, auth, customers, exports, menu, orders, reports, settings, staff
 
 log = logging.getLogger("frosty")
 CLEANUP_INTERVAL_SECONDS = 3600
@@ -72,11 +72,12 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+        expose_headers=["Content-Disposition"],  # export file names
         max_age=86400,  # cache preflights for a day: one OPTIONS per route per browser
     )
 
     v1 = APIRouter(prefix=s.api_prefix)
-    for r in (auth, staff, settings, menu, customers, orders, audit, reports):
+    for r in (auth, staff, settings, menu, customers, orders, audit, reports, exports):
         v1.include_router(r.router)
 
     # HEAD too: uptime monitors (UptimeRobot) probe with HEAD by default.

@@ -19,19 +19,15 @@ EVENT_TYPES = {
 }  # fmt: skip
 
 
-@router.get("", summary="Search the append-only audit log, newest first")
-async def list_audit(
-    _: CurrentActor,
-    conn: Conn,
-    search: str | None = Query(default=None, max_length=200),
-    type: str | None = Query(default=None, max_length=40),
-    types: str | None = Query(default=None, max_length=1000, description="Comma-separated event types"),
-    from_: date | None = Query(default=None, alias="from"),
+def audit_where(
+    search: str | None = None,
+    type: str | None = None,
+    types: str | None = None,
+    from_: date | None = None,
     to: date | None = None,
-    orderId: str | None = Query(default=None, max_length=64),
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=60, ge=1, le=100_000),
-):
+    orderId: str | None = None,
+) -> tuple[str, list]:
+    """WHERE clause (on alias e, "" when unfiltered) and its arguments for the audit filters."""
     where: list[str] = []
     args: list = []
 
@@ -60,8 +56,28 @@ async def list_audit(
     term = clean(search).lower()
     if term:
         where.append(f"e.search_text LIKE {arg(like_pattern(term))}")
+    return ("WHERE " + " AND ".join(where)) if where else "", args
 
-    cond = ("WHERE " + " AND ".join(where)) if where else ""
+
+@router.get("", summary="Search the append-only audit log, newest first")
+async def list_audit(
+    _: CurrentActor,
+    conn: Conn,
+    search: str | None = Query(default=None, max_length=200),
+    type: str | None = Query(default=None, max_length=40),
+    types: str | None = Query(default=None, max_length=1000, description="Comma-separated event types"),
+    from_: date | None = Query(default=None, alias="from"),
+    to: date | None = None,
+    orderId: str | None = Query(default=None, max_length=64),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=60, ge=1, le=100_000),
+):
+    cond, args = audit_where(search, type, types, from_, to, orderId)
+
+    def arg(v) -> str:
+        args.append(v)
+        return f"${len(args)}"
+
     page_args = f"LIMIT {arg(limit)} OFFSET {arg(offset)}"
     sql = f"""
         SELECT json_build_object(

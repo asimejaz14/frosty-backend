@@ -51,7 +51,8 @@ app/
   idempotency.py   Idempotency-Key support
   sqljson.py       SQL fragments that build the API's JSON in Postgres
   errors.py        {"message", "code", "fields"} error contract
-  routers/         auth, staff, settings, menu, customers, orders, audit, reports
+  routers/         auth, staff, settings, menu, customers, orders, audit, reports, exports
+  exports/         designed PDF (reportlab) and Excel (openpyxl) files: model, theme, builders, renderers
   migrate.py       forward-only SQL migration runner
   cli.py           create-staff
 migrations/        numbered .sql files (0002 = the restaurant menu)
@@ -115,6 +116,18 @@ Other choices worth knowing:
 - Lines only consolidate when `notes` match as well (the frontend doesn't send notes yet).
 - Shisha line names are not prefixed; audit text and price adjustments use `Shisha: Mint + Paan`, as the mock does.
 
+## Exports
+
+`GET /api/v1/exports/{report}?format=pdf|xlsx` returns a designed file for any report or list (sales summary, daily closing, daily sales, monthly revenue, item sales, shisha, payments, price adjustments, customers, order history, audit log). See API_DOCS.md section 13 for every parameter.
+
+- `app/exports/builders.py` turns report data into a format-neutral `Report` (sheets of KPI tiles, notices, facts and tables, see `model.py`).
+- `xlsx.py` and `pdf.py` render that model using the app's palette from `theme.py` (ink, ember accent, success and danger tones). PDF: A4 with a repeating header and "Page x of y" footer. Excel: one sheet per section, real number formats, native charts, print setup.
+- Files are built in memory on a worker thread; nothing is written to disk or shared by link. The frontend downloads the file or hands it to the device share sheet (WhatsApp).
+- New dependencies: `openpyxl`, `reportlab`, and `tzdata` (time zones on Windows).
+- The PDF uses Helvetica, so non-Latin characters print as `?`. Swap in a registered TTF in `pdf.py` if names in other scripts are needed.
+
+To look at sample files, run the tests with `EXPORT_SAMPLES_DIR` set to a folder: every report is written there in both formats.
+
 ## Performance
 
 How the API stays fast:
@@ -162,4 +175,4 @@ The `pg_trgm` extension is created by the migration and is available on Supabase
 .venv\Scripts\python -m pytest -q
 ```
 
-The tests drop and recreate the `public` schema of `frosty_test` (override with `TEST_DATABASE_URL`) and run every business rule end to end: consolidation, shisha normalisation, pricing and audit, checkout, cancellation, visits, business dates, reports, refresh rotation and reuse, lockout, revocation, idempotency, and audit immutability.
+The tests drop and recreate the `public` schema of `frosty_test` (override with `TEST_DATABASE_URL`) and run every business rule end to end: consolidation, shisha normalisation, pricing and audit, checkout, cancellation, visits, business dates, reports, PDF and Excel exports, refresh rotation and reuse, lockout, revocation, idempotency, and audit immutability.

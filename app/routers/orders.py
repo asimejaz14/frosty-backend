@@ -115,18 +115,18 @@ def _removed_event(audit: AuditBatch, order_id: str, row: asyncpg.Record, reason
 # ---------------------------------------------------------------- reads
 
 
-@router.get("", summary="List orders, newest first")
-async def list_orders(
-    _: CurrentActor,
-    conn: Conn,
-    status: Literal["running", "completed", "cancelled", "all"] = "all",
-    from_: date | None = Query(default=None, alias="from"),
+OrderStatusFilter = Literal["running", "completed", "cancelled", "all"]
+MethodFilter = Literal["cash", "online", "all"]
+
+
+def orders_where(
+    status: str = "all",
+    from_: date | None = None,
     to: date | None = None,
-    method: Literal["cash", "online", "all"] = "all",
-    search: str | None = Query(default=None, max_length=120),
-    limit: int | None = Query(default=None, ge=1, le=100_000),
-    offset: int = Query(default=0, ge=0),
-):
+    method: str = "all",
+    search: str | None = None,
+) -> tuple[str, list]:
+    """WHERE clause (on alias o) and its arguments for the order list filters."""
     where: list[str] = ["o.discarded_at IS NULL"]
     args: list = []
 
@@ -145,6 +145,26 @@ async def list_orders(
     term = clean(search).lower().lstrip("#").strip()
     if term:
         where.append(f"o.search_text LIKE {arg(like_pattern(term))}")
+    return " AND ".join(where), args
+
+
+@router.get("", summary="List orders, newest first")
+async def list_orders(
+    _: CurrentActor,
+    conn: Conn,
+    status: OrderStatusFilter = "all",
+    from_: date | None = Query(default=None, alias="from"),
+    to: date | None = None,
+    method: MethodFilter = "all",
+    search: str | None = Query(default=None, max_length=120),
+    limit: int | None = Query(default=None, ge=1, le=100_000),
+    offset: int = Query(default=0, ge=0),
+):
+    cond, args = orders_where(status, from_, to, method, search)
+
+    def arg(v) -> str:
+        args.append(v)
+        return f"${len(args)}"
 
     page = ""
     if limit is not None:
@@ -154,7 +174,7 @@ async def list_orders(
 
     sql = f"""
         SELECT coalesce(json_agg({ORDER} ORDER BY o.created_at DESC, o.number DESC), '[]'::json)
-        FROM (SELECT * FROM orders o WHERE {" AND ".join(where)}
+        FROM (SELECT * FROM orders o WHERE {cond}
               ORDER BY o.created_at DESC, o.number DESC{page}) o
     """
     return RawJSON(await conn.fetchval(sql, *args))
