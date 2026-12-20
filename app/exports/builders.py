@@ -383,7 +383,7 @@ async def item_sales(ctx: Ctx, start: date, end: date) -> Report:
         empty="No sales in this period.",
     )
     kpis = [Kpi("Item sales", total, "money", hero=True), Kpi("Items sold", qty)] + [
-        Kpi(cat, sum(e["quantity"] for e in rows), "int", t.money(sum(e["sales"] for e in rows))) for cat, rows in cats[:2]
+        Kpi(cat, sum(e["quantity"] for e in rows), "int", t.money(sum(e["sales"] for e in rows))) for cat, rows in cats if rows
     ]
     return ctx.report(
         "item-sales", "Item sales", t.period(start, end), f"item-sales_{_dates(start, end)}",
@@ -528,9 +528,9 @@ async def orders(
             Column("Business date", "date", 14),
             Column("Opened", "datetime", 18),
             Column("Customer or table", "text", 20),
-            Column("Status", "status", 12),
+            Column("Status", "status", 14),
             Column("Paid by", "text", 9),
-            Column("Items", "text", 46),
+            Column("Items", "text", 44),
             Column("Total (PKR)", "money", 13),
             Column("Closed", "datetime", 18),
             Column("Cancellation reason", "text", 20),

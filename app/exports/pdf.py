@@ -17,10 +17,12 @@ from reportlab.lib.enums import TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import (
     BaseDocTemplate,
     CondPageBreak,
+    Flowable,
     Frame,
     KeepTogether,
     LongTable,
@@ -95,6 +97,31 @@ def value_color(kind: Kind, v: Value) -> str:
     if kind == "signed_money" and isinstance(v, (int, float)) and v:
         return t.ACCENT_TEXT if v < 0 else t.SUCCESS
     return t.INK
+
+
+class TextLine(Flowable):
+    """One line of text that never wraps, placed exactly like a one-line
+    Paragraph of the same size and leading (baseline at height - fontSize),
+    so it shares a baseline with wrapping Paragraph cells in the same row.
+    Much cheaper than a Paragraph, which matters for 2,000-row tables."""
+
+    def __init__(self, text: str, font: str, size: float, leading: float, color: colors.Color, right: bool):
+        super().__init__()
+        self.text, self.font, self.size, self.leading, self.color, self.right = text, font, size, leading, color, right
+
+    def wrap(self, avail_w, avail_h):
+        self.width, self.height = avail_w, self.leading
+        return avail_w, self.leading
+
+    def draw(self):
+        canvas = self.canv
+        canvas.setFont(self.font, self.size)
+        canvas.setFillColor(self.color)
+        y = self.height - self.size
+        if self.right:
+            canvas.drawRightString(self.width, y, self.text)
+        else:
+            canvas.drawString(0, y, self.text)
 
 
 # ---------------------------------------------------------------- logo
@@ -210,30 +237,45 @@ class _Builder:
         self.story += [Spacer(1, 10), rule, Spacer(1, 14)]
 
     def kpis(self, kpis: list[Kpi]):
-        per_row = 4
+        # Five tiles sit in one row (or rows of five); otherwise rows of four.
+        per_row = 5 if len(kpis) % 5 == 0 and len(kpis) % 4 else 4
         gap = 6
         tile_w = (self.width - gap * (per_row - 1)) / per_row
+        inner = tile_w - 9 - 6  # left and right padding
+        pads = [(8, 1), (1, 1), (1, 8)]  # (top, bottom) for label, value, note
         rows = []
         for start in range(0, len(kpis), per_row):
-            row = []
-            for k in kpis[start : start + per_row]:
+            chunk = kpis[start : start + per_row]
+            cells = []
+            for k in chunk:
                 ink = t.INVERSE_INK if k.hero else t.INK
                 note_color = {"up": t.SUCCESS, "down": t.DANGER}.get(k.tone or "", t.INVERSE_INK_2 if k.hero else t.INK_3)
-                cells = [
-                    [Paragraph(safe(k.label), style(7.5, t.INVERSE_INK_2 if k.hero else t.INK_3))],
-                    [Paragraph(safe(fmt(k.value, k.kind)), style(15 if k.hero else 14, ink, bold=k.hero, leading=18))],
-                    [Paragraph(safe(k.note or " "), style(7, note_color))],
-                ]
-                tile = Table(cells, colWidths=[tile_w])
+                value = plain(fmt(k.value, k.kind))
+                # Shrink a long figure to fit the tile on one line rather than wrap it.
+                size = 15 if k.hero else 14
+                while size > 9 and stringWidth(value, BOLD if k.hero else REGULAR, size) > inner:
+                    size -= 0.5
+                cells.append([
+                    Paragraph(safe(k.label), style(7.5, t.INVERSE_INK_2 if k.hero else t.INK_3)),
+                    Paragraph(escape(value).replace(" ", "&nbsp;"), style(size, ink, bold=k.hero, leading=18)),
+                    Paragraph(safe(k.note) if k.note else "&nbsp;", style(7, note_color)),
+                ])
+            # Every tile in the row gets the same row heights, so the row is even.
+            heights = [
+                max(cell[i].wrap(inner, 1000)[1] for cell in cells) + top + bottom
+                for i, (top, bottom) in enumerate(pads)
+            ]
+            row = []
+            for k, cell in zip(chunk, cells):
+                tile = Table([[x] for x in cell], colWidths=[tile_w], rowHeights=heights)
                 tile.setStyle([
                     ("BACKGROUND", (0, 0), (-1, -1), c(t.INVERSE if k.hero else t.SURFACE_2)),
                     ("ROUNDEDCORNERS", [7, 7, 7, 7]),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
                     ("LEFTPADDING", (0, 0), (-1, -1), 9),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ("TOPPADDING", (0, 0), (-1, 0), 8),
-                    ("TOPPADDING", (0, 1), (-1, -1), 1),
-                    ("BOTTOMPADDING", (0, 0), (-1, -2), 1),
-                    ("BOTTOMPADDING", (0, -1), (-1, -1), 8),
+                    *[("TOPPADDING", (0, i), (-1, i), top) for i, (top, _) in enumerate(pads)],
+                    *[("BOTTOMPADDING", (0, i), (-1, i), bottom) for i, (_, bottom) in enumerate(pads)],
                 ])  # fmt: skip
                 row += [tile, ""]
             row += [""] * (per_row * 2 - len(row))
@@ -335,7 +377,6 @@ class _Builder:
         weights = [col.width for col in tb.columns]
         scale = self.width / sum(weights)
         widths = [w * scale for w in weights]
-        cell = style(8, t.INK, leading=10)
         head_style = style(7.5, t.INVERSE_INK, bold=True, leading=9)
         data = [[
             Paragraph(safe(col.header), ParagraphStyle("h", parent=head_style, alignment=TA_RIGHT if col.kind in NUMERIC else TA_LEFT))
@@ -351,35 +392,36 @@ class _Builder:
             ("TOPPADDING", (0, 0), (-1, 0), 6),
             ("BOTTOMPADDING", (0, 0), (-1, 0), 6),
             ("LINEBELOW", (0, 1), (-1, -1), 0.4, c(t.LINE)),
-            ("FONTNAME", (0, 1), (-1, -1), REGULAR),
-            ("FONTSIZE", (0, 1), (-1, -1), 8),
-            ("TEXTCOLOR", (0, 1), (-1, -1), c(t.INK)),
         ]
-        for i, col in enumerate(tb.columns):
-            if col.kind in NUMERIC:
-                cmds.append(("ALIGN", (i, 1), (i, -1), "RIGHT"))
+        # Every body cell is 8 pt text with 10 pt leading, drawn as a Paragraph
+        # (text that may wrap) or a TextLine placed like one, so text in all
+        # columns of a row shares one baseline.
+        styles: dict[tuple, ParagraphStyle] = {}
+
+        def cell(text: str, col_kind: Kind, color: str, bold=False) -> Flowable:
+            right = col_kind in NUMERIC
+            # Numbers, statuses, dates and single words never wrap.
+            if col_kind != "text" or (len(text) <= 14 and " " not in text):
+                return TextLine(plain(text), BOLD if bold else REGULAR, 8, 10, c(color), right)
+            key = (right, color, bold)
+            if key not in styles:
+                styles[key] = style(8, color, bold=bold, align=TA_RIGHT if right else TA_LEFT, leading=10)
+            return Paragraph(safe(text), styles[key])
+
         for n, values in enumerate(rows, start=1):
-            line = []
-            for col, v in zip(tb.columns, values):
-                text = fmt(v, col.kind, compact=True)
-                color = value_color(col.kind, v)
-                # Numbers, statuses, dates and single words never wrap.
-                if col.kind != "text" or (len(text) <= 14 and " " not in text):
-                    line.append(plain(text))
-                    if color != t.INK:
-                        cmds.append(("TEXTCOLOR", (len(line) - 1, n), (len(line) - 1, n), c(color)))
-                else:
-                    st = cell if color == t.INK else ParagraphStyle("v", parent=cell, textColor=c(color))
-                    line.append(Paragraph(safe(text), st))
-            data.append(line)
+            data.append([
+                cell(fmt(v, col.kind, compact=True), col.kind, value_color(col.kind, v)) for col, v in zip(tb.columns, values)
+            ])
             if n % 2 == 0:
                 cmds.append(("BACKGROUND", (0, n), (-1, n), c(t.SURFACE_2)))
         if tb.totals:
             n = len(data)
-            data.append([plain(fmt(v, col.kind, compact=True) if i else (v or "")) for i, (col, v) in enumerate(zip(tb.columns, tb.totals))])
+            data.append([
+                cell(fmt(v, col.kind, compact=True) if i else str(v or ""), col.kind if i else "text", t.INK, bold=True)
+                for i, (col, v) in enumerate(zip(tb.columns, tb.totals))
+            ])  # fmt: skip
             cmds += [
                 ("BACKGROUND", (0, n), (-1, n), c(t.SURFACE_3)),
-                ("FONTNAME", (0, n), (-1, n), BOLD),
                 ("LINEABOVE", (0, n), (-1, n), 1, c(t.INK)),
                 ("TOPPADDING", (0, n), (-1, n), 5.5),
                 ("BOTTOMPADDING", (0, n), (-1, n), 5.5),

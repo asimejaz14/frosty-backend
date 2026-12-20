@@ -719,7 +719,7 @@ Errors are the usual JSON (`422`, `401`), so check `res.ok` before reading the b
 | `closing` | `businessDate` | One business day: day bounds, KPIs, running-orders warning and list, items, price adjustments |
 | `daily-sales` | `from`, `to` | Revenue, orders, cash, online and cash share per day, with a chart |
 | `monthly-revenue` | `from`, `to` | The same, grouped by month |
-| `item-sales` | `from`, `to` | Every food, drink and shisha sold, quantity, sales and share |
+| `item-sales` | `from`, `to` | Cards for total sales, items sold, and one per category that sold anything (Food, Drinks and beverages, Shisha); then every item sold, with quantity, sales and share |
 | `shisha` | `from`, `to` | Every shisha by its flavors (single or mixed), plus flavor popularity |
 | `payments` | `from`, `to` | Cash and online per day |
 | `adjustments` | `from`, `to` | Lines sold at a price different from the menu, with the net |
@@ -732,7 +732,7 @@ A range report without dates returns `422 "Choose a date range"`; `closing` with
 Notes:
 
 - **Excel**: one sheet per section, numbers stored as numbers with currency formats, totals rows, native charts, filters and frozen headers on list sheets, set up to print on A4.
-- **PDF**: A4, landscape for wide tables. The table header repeats on every page. Long lists stop at 2,000 rows with a note; the Excel file always has every row.
+- **PDF**: A4, landscape for wide tables. Cards in a row are all the same height (five cards share one row; otherwise rows of four). Every table cell uses the same 8 pt text and line height, so all columns of a row sit on one baseline. The table header repeats on every page. Long lists stop at 2,000 rows with a note; the Excel file always has every row.
 - Dates and times use the business time zone and business dates, the same as `/reports`.
 - The PDF uses the standard Helvetica font, so characters outside Western European scripts (for example Urdu names) print as `?`. Excel keeps them.
 - Files are built in memory on each request; nothing is stored or linked publicly. Example timings on 10,000 orders: summary PDF about 0.5 s, 5-day order history PDF about 3 s.
