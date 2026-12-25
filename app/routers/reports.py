@@ -29,7 +29,7 @@ def _orders_cte(name: str, where: str) -> str:
     """Orders in scope joined with their (single) payment."""
     return f"""{name} AS MATERIALIZED (
         SELECT o.id, o.number, o.status, o.payment_status, o.business_date, o.created_at,
-               o.completed_at, o.total, o.customer_id, p.amount AS pay_amount, p.method AS pay_method
+               o.completed_at, o.total, o.service_charge, o.customer_id, p.amount AS pay_amount, p.method AS pay_method
         FROM orders o LEFT JOIN payments p ON p.order_id = o.id
         WHERE o.discarded_at IS NULL AND ({where}))"""
 
@@ -79,7 +79,7 @@ def _items() -> str:
 def _totals(src: str, paid_extra: str = "") -> str:
     paid = f"status = 'completed' AND payment_status = 'paid'{paid_extra}"
     return f"""(SELECT json_build_object(
-            'revenue', t.revenue, 'cash', t.cash, 'online', t.online, 'orders', t.orders,
+            'revenue', t.revenue, 'serviceCharges', t.service_charges, 'cash', t.cash, 'online', t.online, 'orders', t.orders,
             'completed', t.completed, 'running', t.running, 'cancelled', t.cancelled,
             'averageOrderValue', CASE WHEN t.completed > 0
                                       THEN round(t.revenue::numeric / t.completed)::bigint ELSE 0 END)
@@ -88,6 +88,7 @@ def _totals(src: str, paid_extra: str = "") -> str:
                      count(*) FILTER (WHERE status = 'running') AS running,
                      count(*) FILTER (WHERE status = 'cancelled') AS cancelled,
                      coalesce(sum(pay_amount) FILTER (WHERE {paid}), 0) AS revenue,
+                     coalesce(sum(service_charge) FILTER (WHERE {paid}), 0) AS service_charges,
                      coalesce(sum(pay_amount) FILTER (WHERE {paid} AND pay_method = 'cash'), 0) AS cash,
                      coalesce(sum(pay_amount) FILTER (WHERE {paid} AND pay_method = 'online'), 0) AS online
               FROM {src}) t)"""

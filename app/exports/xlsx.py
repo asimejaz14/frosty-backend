@@ -126,8 +126,9 @@ class _Writer:
         self.gap(14)
 
     def kpis(self, kpis: list[Kpi]):
-        for start in range(0, len(kpis), KPI_PER_ROW):
-            chunk = kpis[start : start + KPI_PER_ROW]
+        per_row = 3 if len(kpis) == 9 else KPI_PER_ROW  # nine as 3 x 3, not a lone ninth
+        for start in range(0, len(kpis), per_row):
+            chunk = kpis[start : start + per_row]
             rows = (self.row, self.row + 1, self.row + 2)
             for i, k in enumerate(chunk):
                 bg = _fill(t.INVERSE if k.hero else t.SURFACE_2)

@@ -131,7 +131,12 @@ async def test_staff_rules(client, auth):
 
 async def test_settings(client, auth):
     s = (await client.get("/settings", headers=auth)).json()
+    areas = s.pop("tableAreas")
     assert s == {"businessName": "Frosty Terrace", "timezone": "Asia/Karachi", "dayStartHour": 4, "currency": "PKR"}
+    assert [(a["id"], a["name"], a["tables"]) for a in areas] == [
+        (id_, name, [str(n) for n in range(1, count + 1)])
+        for id_, name, count in [("main", "Main Hall", 14), ("inside", "Inside", 12), ("outside", "Outside", 6)]
+    ]
     r = await client.patch("/settings", headers=auth, json={"dayStartHour": 9})
     assert r.status_code == 422 and r.json()["message"] == "Business day must start between 00:00 and 08:00"
     r = await client.patch("/settings", headers=auth, json={"timezone": "UTC"})
@@ -250,18 +255,18 @@ async def test_order_lifecycle(client, auth, menu_ids):
     o = (await client.request("DELETE", f"/orders/{oid}/items/{tea_line['id']}", headers=auth,
                               json={"reason": "Changed mind"})).json()
     assert all(i["id"] != tea_line["id"] for i in o["items"])
-    assert o["total"] == sum(i["lineTotal"] for i in o["items"]) == o["subtotal"]
-    # 0*2 + 1100*1 + 2000*2 + 1900*1
-    assert o["total"] == 7000
+    # 0*2 + 1100*1 + 2000*2 + 1900*1, plus the usual service charge
+    assert o["subtotal"] == sum(i["lineTotal"] for i in o["items"]) == 7000
+    assert o["serviceCharge"] == 200 and o["serviceChargeEdited"] is False and o["total"] == 7200
 
     # Checkout.
-    r = await client.post(f"/orders/{oid}/checkout", headers=auth, json={"method": "cash", "amountReceived": 6999})
+    r = await client.post(f"/orders/{oid}/checkout", headers=auth, json={"method": "cash", "amountReceived": 7199})
     assert r.status_code == 422
     r = await client.post(f"/orders/{oid}/checkout", headers=auth, json={"method": "cash", "amountReceived": 8000})
     assert r.status_code == 200, r.text
     o = r.json()
     assert o["status"] == "completed" and o["paymentStatus"] == "paid" and o["completedAt"]
-    assert o["payments"][0]["amount"] == 7000 and o["payments"][0]["amountReceived"] == 8000
+    assert o["payments"][0]["amount"] == 7200 and o["payments"][0]["amountReceived"] == 8000
 
     # Closed orders do not change.
     r = await add({"kind": "menu", "menuItemId": menu_ids["tea"], "quantity": 1})
@@ -283,7 +288,7 @@ async def test_order_lifecycle(client, auth, menu_ids):
     removed = next(e for e in trail["items"] if e["type"] == "item.removed")
     assert removed["prev"] == "1 × Peach Iced Tea" and removed["details"] == "Changed mind"
     paid = next(e for e in trail["items"] if e["type"] == "payment.recorded")
-    assert paid["next"] == "7000" and paid["details"] == "Cash, received 8000"
+    assert paid["next"] == "7200" and paid["details"] == "Cash, received 8000"
     first_shisha = next(e for e in reversed(trail["items"]) if e["type"] == "item.added" and "shisha" in e["next"])
     assert first_shisha["next"] == "1 × Normal shisha: Mint + Paan"
 
@@ -305,7 +310,7 @@ async def test_rename_updates_running_orders_only(client, auth, menu_ids):
     c = (await client.post("/customers", headers=auth, json={"name": "Zain Abbas"})).json()
     done = (await client.post("/orders", headers=auth, json={"customerId": c["id"]})).json()
     await client.post(f"/orders/{done['id']}/items", headers=auth, json={"kind": "menu", "menuItemId": menu_ids["tea"], "quantity": 1})
-    await client.post(f"/orders/{done['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 420})
+    await client.post(f"/orders/{done['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 520})
     running = (await client.post("/orders", headers=auth, json={"customerId": c["id"]})).json()
     await client.patch(f"/customers/{c['id']}", headers=auth, json={"name": "Zain Abbas Khan"})
     assert (await client.get(f"/orders/{running['id']}", headers=auth)).json()["customerName"] == "Zain Abbas Khan"
@@ -340,6 +345,7 @@ async def test_reports(client, auth):
     d = (await client.get("/reports/dashboard", headers=auth, params={"businessDate": today})).json()
     t = d["totals"]
     assert t["revenue"] == revenue and t["cash"] == cash and t["online"] == revenue - cash
+    assert t["serviceCharges"] == sum(o["serviceCharge"] for o in completed) > 0
     assert t["orders"] == len([o for o in orders if o["businessDate"] == today])
     assert t["completed"] == len(completed) and t["averageOrderValue"] == round(revenue / len(completed))
     assert len(d["hourly"]) == 24 and sum(h["orders"] for h in d["hourly"]) == t["orders"]
@@ -356,6 +362,8 @@ async def test_reports(client, auth):
     rr = (await client.get("/reports/range", headers=auth, params={"from": start, "to": today})).json()
     assert len(rr["series"]) == 7 and rr["series"][-1]["revenue"] == revenue
     assert rr["totals"]["revenue"] == revenue
+    # Item sales and service charges add up to revenue.
+    assert sum(e["sales"] for rows in rr["items"].values() for e in rows) + rr["totals"]["serviceCharges"] == revenue
     adj = rr["adjustments"]
     assert {a["unitPrice"] for a in adj} >= {0, 1100, 1900}
     zero = next(a for a in adj if a["unitPrice"] == 0)
@@ -591,7 +599,7 @@ async def test_update_order_rules(client, auth, menu_ids):
     before = len((await client.get("/customers", headers=auth, params={"search": "Ghost Guest"})).json())
     await client.post(f"/orders/{o2['id']}/items", headers=auth,
                       json={"kind": "menu", "menuItemId": menu_ids["tea"], "quantity": 1})
-    await client.post(f"/orders/{o2['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 420})
+    await client.post(f"/orders/{o2['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 520})
     # 5. Completed order: 409.
     r = await client.patch(f"/orders/{o2['id']}", headers=auth, json={"newCustomerName": "Ghost Guest"})
     assert r.status_code == 409
@@ -654,7 +662,7 @@ async def test_discard_empty_order(client, auth, menu_ids):
     assert r.status_code == 409 and r.json()["message"] == f"Order #{c['number']} is cancelled and can no longer change"
     done = (await client.post("/orders", headers=auth, json={"tableNumber": "34"})).json()
     await client.post(f"/orders/{done['id']}/items", headers=auth, json=add)
-    await client.post(f"/orders/{done['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 420})
+    await client.post(f"/orders/{done['id']}/checkout", headers=auth, json={"method": "online", "amountReceived": 520})
     assert (await client.delete(f"/orders/{done['id']}", headers=auth)).status_code == 409
     assert (await client.delete("/orders/ord_missing", headers=auth)).status_code == 404
 
@@ -780,7 +788,7 @@ async def test_dashboard_hourly_by_payment_time(client, auth, menu_ids):
         o = (await client.post("/orders", headers=auth, json={"tableNumber": table})).json()
         await client.post(f"/orders/{o['id']}/items", headers=auth, json=line)
         if pay:
-            await client.post(f"/orders/{o['id']}/checkout", headers=auth, json={"method": "cash", "amountReceived": 2000})
+            await client.post(f"/orders/{o['id']}/checkout", headers=auth, json={"method": "cash", "amountReceived": 2100})
         return o["id"]
 
     late, after_day, running = await order("50"), await order("51"), await order("52", pay=False)
@@ -806,11 +814,11 @@ async def test_dashboard_hourly_by_payment_time(client, auth, menu_ids):
     by_hour = {h["hour"]: h for h in d["hourly"]}
     assert (by_hour[19]["orders"], by_hour[19]["revenue"], by_hour[19]["paidOrders"]) == (1, 0, 0)
     assert (by_hour[20]["orders"], by_hour[20]["revenue"], by_hour[20]["paidOrders"]) == (1, 0, 0)
-    assert (by_hour[21]["orders"], by_hour[21]["revenue"], by_hour[21]["paidOrders"]) == (0, 2000, 1)
+    assert (by_hour[21]["orders"], by_hour[21]["revenue"], by_hour[21]["paidOrders"]) == (0, 2100, 1)
     last = d["hourly"][23]
-    assert last["slot"] == 23 and last["revenue"] == 2000 and last["paidOrders"] == 1 and last["orders"] == 1
+    assert last["slot"] == 23 and last["revenue"] == 2100 and last["paidOrders"] == 1 and last["orders"] == 1
     t = d["totals"]
-    assert sum(h["revenue"] for h in d["hourly"]) == t["revenue"] == 4000
+    assert sum(h["revenue"] for h in d["hourly"]) == t["revenue"] == 4200 and t["serviceCharges"] == 200
     assert sum(h["paidOrders"] for h in d["hourly"]) == t["completed"] == 2
     assert sum(h["orders"] for h in d["hourly"]) == t["orders"] == 3
 
@@ -819,7 +827,7 @@ async def test_dashboard_hourly_by_payment_time(client, auth, menu_ids):
 
 
 async def test_menu_changes_do_not_touch_existing_orders(client, auth):
-    item = await _menu(client, auth, "food", "Club Sandwich", 1000)
+    item = await _menu(client, auth, "food", "Tuna Sandwich", 1000)
     flavor = await _menu(client, auth, "shisha", "Watermelon", 0, tier="premium")
     tier_price = next(t["price"] for t in (await client.get("/menu/shisha-tiers", headers=auth)).json() if t["id"] == "premium")
 
@@ -838,7 +846,7 @@ async def test_menu_changes_do_not_touch_existing_orders(client, auth):
     r = await client.post(f"/orders/{paid['id']}/checkout", headers=auth,
                           json={"method": "cash", "amountReceived": o["total"]})
     paid_before = r.json()
-    assert paid_before["total"] == 2 * 1000 + tier_price
+    assert paid_before["total"] == 2 * 1000 + tier_price + 100  # and the service charge
     running = (await client.post("/orders", headers=auth, json={"tableNumber": "61"})).json()
     await add(running["id"], sandwich)
     running_before = await add(running["id"], shisha)
@@ -847,7 +855,7 @@ async def test_menu_changes_do_not_touch_existing_orders(client, auth):
 
     # The menu changes: new prices, new names, taken off the menu.
     await client.patch(f"/menu/items/{item['id']}", headers=auth,
-                       json={"basePrice": 1500, "name": "Club Sandwich Deluxe", "available": False})
+                       json={"basePrice": 1500, "name": "Tuna Sandwich Deluxe", "available": False})
     await client.patch(f"/menu/items/{flavor['id']}", headers=auth, json={"name": "Watermelon Ice"})
     await client.patch("/menu/shisha-tiers/premium", headers=auth, json={"price": tier_price + 500})
 
@@ -866,15 +874,251 @@ async def test_menu_changes_do_not_touch_existing_orders(client, auth):
     r = await client.patch(f"/orders/{running['id']}/items/{line['id']}", headers=auth, json={"quantity": 3})
     assert r.status_code == 200
     line = next(i for i in r.json()["items"] if i["id"] == line["id"])
-    assert (line["name"], line["unitPrice"], line["lineTotal"]) == ("Club Sandwich", 1000, 3000)
+    assert (line["name"], line["unitPrice"], line["lineTotal"]) == ("Tuna Sandwich", 1000, 3000)
     # New lines use the new menu: the unavailable item can't be added, the flavor comes at the new price.
     r = await client.post(f"/orders/{running['id']}/items", headers=auth, json=sandwich)
-    assert r.status_code == 422 and r.json()["message"] == "Club Sandwich Deluxe is marked unavailable"
+    assert r.status_code == 422 and r.json()["message"] == "Tuna Sandwich Deluxe is marked unavailable"
     o = await add(running["id"], shisha)
     shishas = sorted((i["unitPrice"], i["name"]) for i in o["items"] if i["kind"] == "shisha")
     assert shishas == [(tier_price, "Watermelon"), (tier_price + 500, "Watermelon Ice")]
 
     await client.patch("/menu/shisha-tiers/premium", headers=auth, json={"price": tier_price})
+
+
+# ---------------------------------------------------------------- service charge
+
+
+async def test_service_charge(client, auth, menu_ids):
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "70"})).json()
+    oid = o["id"]
+    state = lambda o: (o["subtotal"], o["serviceCharge"], o["serviceChargeEdited"], o["total"])  # noqa: E731
+    patch = lambda body: client.patch(f"/orders/{oid}", headers=auth, json=body)  # noqa: E731
+    assert state(o) == (0, 0, False, 0)
+
+    # It follows the subtotal, on both sides of every step.
+    o = (await client.post(f"/orders/{oid}/items", headers=auth,
+                           json={"kind": "menu", "menuItemId": menu_ids["tea"], "quantity": 1, "unitPrice": 1})).json()
+    line = f"/orders/{oid}/items/{o['items'][0]['id']}"
+    assert state(o) == (1, 100, False, 101)
+    for price, charge in [(4999, 100), (5000, 200), (9999, 200), (10000, 300), (0, 0), (4999, 100)]:
+        o = (await client.patch(line, headers=auth, json={"unitPrice": price})).json()
+        assert state(o) == (price, charge, False, price + charge)
+    changed = "order.service_charge_changed"
+    assert await _trail(client, auth, oid, changed) == []  # automatic changes write no event
+
+    # Staff set it: it stays when items change.
+    r = await patch({"serviceCharge": 150})
+    assert r.status_code == 200 and state(r.json()) == (4999, 150, True, 5149)
+    o = (await client.patch(line, headers=auth, json={"unitPrice": 12000})).json()
+    assert state(o) == (12000, 150, True, 12150)
+    assert state((await patch({"serviceCharge": 0})).json()) == (12000, 0, True, 12000)
+    assert state((await patch({"tableNumber": "71"})).json()) == (12000, 0, True, 12000)  # left out: no change
+    # null: back to the usual charge. Setting the usual amount by hand keeps it, without an event.
+    assert state((await patch({"serviceCharge": None})).json()) == (12000, 300, False, 12300)
+    assert state((await patch({"serviceCharge": 300})).json()) == (12000, 300, True, 12300)
+    assert state((await patch({"serviceCharge": 300})).json()) == (12000, 300, True, 12300)
+    ev = await _trail(client, auth, oid, changed)
+    assert [(e["prev"], e["next"]) for e in reversed(ev)] == [("100", "150"), ("150", "0"), ("0", "300")]
+    assert len(await _trail(client, auth, oid, "order.updated")) == 1  # only the table change
+
+    for bad in (-1, 10.5, "abc", "100", True, [1]):
+        r = await patch({"serviceCharge": bad})
+        assert r.status_code == 422 and r.json()["message"] == "Service charge must be a whole number, 0 or more", bad
+        assert "serviceCharge" in r.json()["fields"]
+    assert (await patch({"serviceCharge": 10**12})).status_code == 422
+
+    # Table and charge in one call: one event each.
+    o = (await patch({"tableNumber": "72", "serviceCharge": 250})).json()
+    assert o["tableNumber"] == "72" and state(o) == (12000, 250, True, 12250)
+    assert len(await _trail(client, auth, oid, "order.updated")) == 2
+
+    # Checkout asks for the new total.
+    pay = lambda amount: client.post(f"/orders/{oid}/checkout", headers=auth,  # noqa: E731
+                                     json={"method": "online", "amountReceived": amount})
+    assert (await pay(12249)).json()["code"] == "PAYMENT_SHORT"
+    o = (await pay(12250)).json()
+    assert o["payments"][0]["amount"] == 12250 and state(o) == (12000, 250, True, 12250)
+    assert (await _trail(client, auth, oid, "payment.recorded"))[0]["next"] == "12250"
+    r = await patch({"serviceCharge": 0})
+    assert r.status_code == 409 and r.json()["code"] == "ORDER_CLOSED"
+
+
+# ---------------------------------------------------------------- table areas
+
+
+async def test_table_areas(client, auth):
+    before = (await client.get("/settings", headers=auth)).json()["tableAreas"]
+    save = lambda areas: client.patch("/settings", headers=auth, json={"tableAreas": areas})  # noqa: E731
+    latest = lambda: client.get("/audit", headers=auth, params={"type": "settings.updated", "limit": 1})  # noqa: E731
+
+    # Saved in the order sent, names cleaned; the same table name is fine in two areas, and an area can be empty.
+    r = await save([
+        {"id": "roof", "name": "  Roof   Top ", "tables": ["2", " 1 ", "VIP  1"]},
+        {"id": "inside", "name": "Inside", "tables": ["1"]},
+        {"id": "new", "name": "An area with a long name and no tables", "tables": []},
+    ])  # fmt: skip
+    assert r.status_code == 200, r.text
+    saved = r.json()["tableAreas"]
+    assert saved == [
+        {"id": "roof", "name": "Roof Top", "tables": ["2", "1", "VIP 1"]},
+        {"id": "inside", "name": "Inside", "tables": ["1"]},
+        {"id": "new", "name": "An area with a long name and no tables", "tables": []},
+    ]
+    ev = (await latest()).json()["items"][0]
+    assert ev["prev"] == "Main Hall: 14 tables, Inside: 12 tables, Outside: 6 tables"
+    assert ev["next"] == "Roof Top: 3 tables, Inside: 1 table, An area with a long name and no tables: 0 tables"
+    # No change, no event; other settings leave the areas alone.
+    await save(saved)
+    assert (await client.patch("/settings", headers=auth, json={"dayStartHour": 4})).json()["tableAreas"] == saved
+    assert (await latest()).json()["items"][0]["id"] == ev["id"]
+
+    area = lambda name="A", tables=(), id_="a": {"id": id_, "name": name, "tables": list(tables)}  # noqa: E731
+    for bad, message in [
+        ([], "Keep at least one area"),
+        ([area("  ")], "Every area needs a name"),
+        ([area("x" * 41)], "An area name can be up to 40 characters"),
+        ([area("Hall"), area("hALL ", id_="b")], 'There are two areas called "hALL"'),
+        ([area("Hall"), area("Roof")], "Every area needs its own id, up to 40 characters"),
+        ([area("Hall", id_="x" * 41)], "Every area needs its own id, up to 40 characters"),
+        ([area("Hall", ["Vip", "vIP "])], "Hall vIP is listed twice"),
+        ([area("Hall", [" "])], "Every table needs a number or name"),
+        ([area("x" * 18, ["10"])],
+         f'"{"x" * 18} 10" is too long. The area and table can be up to 20 characters together'),
+    ]:
+        r = await save(bad)
+        assert r.status_code == 422 and r.json()["message"] == message, r.text
+    assert (await save([area("x" * 18, ["1"])])).status_code == 200  # exactly 20
+    await save(before)
+
+    # Orders: free text, the area is part of the table, and "Table " is only added to a number.
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "Patio 83"})).json()
+    oid = o["id"]
+    assert o["tableNumber"] == "Patio 83"
+    assert (await _trail(client, auth, oid, "order.created"))[0]["details"] == "Patio 83"
+    for term in ("patio 83", "table 83", "T83", "table patio 83"):
+        found = (await client.get("/orders", headers=auth, params={"search": term})).json()
+        assert [x["id"] for x in found] == [oid], term
+    await client.patch(f"/orders/{oid}", headers=auth, json={"tableNumber": "84"})
+    ev = (await _trail(client, auth, oid, "order.updated"))[0]
+    assert (ev["prev"], ev["next"]) == ("Patio 83", "Table 84")
+    assert (await client.get("/orders", headers=auth, params={"search": "t83"})).json() == []
+    await client.delete(f"/orders/{oid}", headers=auth)
+
+
+# ---------------------------------------------------------------- deleting menu items, duplicate names
+
+
+async def test_delete_menu_item(client, auth):
+    wrap = await _menu(client, auth, "food", "Falafel Wrap", 600)
+    berry = await _menu(client, auth, "shisha", "Cranberry", 0, tier="normal")
+    o = (await client.post("/orders", headers=auth, json={"tableNumber": "90"})).json()
+    items = f"/orders/{o['id']}/items"
+    add_wrap = {"kind": "menu", "menuItemId": wrap["id"], "quantity": 1}
+    add_berry = {"kind": "shisha", "flavorIds": [berry["id"]], "quantity": 1}
+    await client.post(items, headers=auth, json=add_wrap)
+    before = (await client.post(items, headers=auth, json=add_berry)).json()
+
+    for item in (wrap, berry):
+        r = await client.delete(f"/menu/items/{item['id']}", headers=auth)
+        assert r.status_code == 204 and r.content == b""
+        ev = (await client.get("/audit", headers=auth, params={"type": "menu.deleted", "limit": 1})).json()["items"][0]
+        assert (ev["entity"], ev["entityId"], ev["entityLabel"]) == ("menu_item", item["id"], item["name"])
+    listed = {i["id"] for i in (await client.get("/menu/items", headers=auth)).json()}
+    assert not listed & {wrap["id"], berry["id"]}
+
+    for r in (
+        await client.delete(f"/menu/items/{wrap['id']}", headers=auth),
+        await client.patch(f"/menu/items/{wrap['id']}", headers=auth, json={"available": False}),
+        await client.post(items, headers=auth, json=add_wrap),
+        await client.delete("/menu/items/itm_missing", headers=auth),
+    ):
+        assert r.status_code == 404 and r.json()["message"] == "Menu item not found"
+    r = await client.post(items, headers=auth, json=add_berry)
+    assert r.status_code == 422 and r.json()["message"] == "Choose at least one valid flavor"
+
+    # The running order keeps its lines, and they can still be edited and paid.
+    assert (await client.get(f"/orders/{o['id']}", headers=auth)).json() == before
+    line = before["items"][0]
+    r = await client.patch(f"{items}/{line['id']}", headers=auth, json={"quantity": 3, "unitPrice": 500})
+    assert r.status_code == 200 and r.json()["subtotal"] == 1500 + before["items"][1]["lineTotal"]
+
+    # The name can be used again.
+    again = await _menu(client, auth, "food", "falafel wrap", 650)
+    assert again["id"] != wrap["id"]
+
+
+async def test_no_duplicate_menu_items(client, auth):
+    async def create(category, name, tier=None):
+        return await client.post("/menu/items", headers=auth, json={
+            "categoryId": category, "name": name, "basePrice": 100, "shishaTier": tier, "available": False,
+        })  # fmt: skip
+
+    def taken(r, message):
+        assert r.status_code == 409, r.text
+        assert r.json() == {"message": message, "code": "MENU_ITEM_EXISTS", "fields": {"name": message}}
+
+    taken(await create("food", "  club   SANDWICH "), '"Club Sandwich" is already on the menu')
+    assert (await create("beverage", "Club Sandwich")).status_code == 201  # another category
+    first = (await create("shisha", "Guava", "normal")).json()
+    premium = (await create("shisha", "Guava", "premium")).json()  # another type
+    taken(await create("shisha", "guava", "normal"), '"Guava" is already a Normal flavor')  # unavailable ones count
+
+    patch = lambda id_, body: client.patch(f"/menu/items/{id_}", headers=auth, json=body)  # noqa: E731
+    taken(await patch(premium["id"], {"shishaTier": "normal"}), '"Guava" is already a Normal flavor')
+    other = (await create("food", "Guava Tart")).json()
+    taken(await patch(other["id"], {"name": "club sandwich"}), '"Club Sandwich" is already on the menu')
+    taken(await patch(other["id"], {"name": "Club Sandwich", "categoryId": "beverage"}),
+          '"Club Sandwich" is already on the menu')
+    # An item doesn't clash with itself.
+    assert (await patch(first["id"], {"name": "GUAVA", "available": True})).json()["name"] == "GUAVA"
+
+    # Two tills at once: one wins.
+    import asyncio
+
+    codes = [r.status_code for r in await asyncio.gather(*(create("food", "Race Cake") for _ in range(4)))]
+    assert sorted(codes) == [201, 409, 409, 409]
+
+
+async def test_upgrade_from_0007(database):
+    """Migrations 0008 to 0010 on a database that already has orders and duplicate names."""
+    from app.migrate import MIGRATIONS_DIR
+
+    conn = await asyncpg.connect(TEST_DB)
+    try:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.execute("CREATE SCHEMA upgrade; SET LOCAL search_path = upgrade, public")
+            files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+            for path in files[:7]:
+                await conn.execute(path.read_text(encoding="utf-8"))
+            await conn.execute("""
+                INSERT INTO staff (id, name, initials, username, password_hash) VALUES ('s', 'S', 'S', 'sss', 'x');
+                INSERT INTO orders (id, table_number, status, payment_status, business_date, subtotal, total, created_by) VALUES
+                    ('run', '1', 'running', 'unpaid', '2026-01-01', 5000, 5000, 's'),
+                    ('empty', '2', 'running', 'unpaid', '2026-01-01', 0, 0, 's'),
+                    ('done', '3', 'completed', 'paid', '2026-01-01', 7000, 7000, 's'),
+                    ('gone', '4', 'cancelled', 'unpaid', '2026-01-01', 900, 900, 's');
+                INSERT INTO menu_items (id, category_id, name, base_price, shisha_tier, created_at) VALUES
+                    ('a', 'food', 'Fries (2)', 1, NULL, now() + interval '1 s'),
+                    ('b', 'food', ' fries ', 1, NULL, now() + interval '2 s'),
+                    ('c', 'shisha', 'Mint', 1, 'normal', now()),
+                    ('d', 'shisha', 'Mint', 1, 'premium', now()),
+                    ('e', 'shisha', 'MINT', 1, 'normal', now() + interval '1 s');
+            """)
+            for path in files[7:]:
+                await conn.execute(path.read_text(encoding="utf-8"))
+            rows = await conn.fetch("SELECT id, service_charge, total, service_charge_edited FROM orders")
+            assert {r["id"]: tuple(r)[1:] for r in rows} == {
+                "run": (200, 5200, False), "empty": (0, 0, False), "done": (0, 7000, False), "gone": (0, 900, False),
+            }  # fmt: skip
+            names = {r["id"]: r["name"] for r in await conn.fetch("SELECT id, name FROM menu_items WHERE length(id) = 1")}
+            assert names == {"a": "Fries (2)", "b": "fries (3)", "c": "Mint", "d": "Mint", "e": "MINT (2)"}
+            assert await conn.fetchval("SELECT name FROM menu_items WHERE id = 'itm_fries'") == "Fries"
+        finally:
+            await tx.rollback()
+    finally:
+        await conn.close()
 
 
 # ---------------------------------------------------------------- exports (designed Excel and PDF)
@@ -918,6 +1162,20 @@ async def test_exports(client, auth):
     totals = next(row for row in ws.iter_rows(values_only=True) if row[1] == "Total")
     assert totals[2] == rng["totals"]["orders"] and totals[3] == rng["totals"]["revenue"]
     assert sum(1 for row in ws.iter_rows(values_only=True) if isinstance(row[1], datetime)) == 7
+
+    # Service charges: a card in summary and closing, a column in orders.
+    async def cells(report, params):
+        r = await client.get(f"/exports/{report}", headers=auth, params={**params, "format": "xlsx"})
+        return list(load_workbook(io.BytesIO(r.content)).worksheets[0].iter_rows(values_only=True))
+
+    for report, params in (("summary", week), ("closing", {"businessDate": today})):
+        assert any("Service charges" in row for row in await cells(report, params))
+    rows = await cells("orders", week)
+    header = next(row for row in rows if "Service charge (PKR)" in row)
+    listed = (await client.get("/orders", headers=auth, params=week)).json()
+    total = next(row for row in rows if row[1] == "Total")
+    assert total[header.index("Service charge (PKR)")] == sum(o["serviceCharge"] for o in listed) > 0
+    assert total[header.index("Total (PKR)")] == sum(o["total"] for o in listed)
 
     # Errors.
     r = await client.get("/exports/summary", headers=auth, params={"format": "pdf"})

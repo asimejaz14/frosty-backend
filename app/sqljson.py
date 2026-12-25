@@ -14,7 +14,7 @@ STAFF = """json_build_object(
 # alias st
 SETTINGS = """json_build_object(
     'businessName', st.business_name, 'timezone', st.timezone,
-    'dayStartHour', st.day_start_hour, 'currency', st.currency)"""
+    'dayStartHour', st.day_start_hour, 'currency', st.currency, 'tableAreas', st.table_areas)"""
 
 # alias m. A shisha flavor's basePrice is its type's current price (derived,
 # never stored per flavor).
@@ -68,6 +68,8 @@ ORDER = """json_build_object(
         FROM payments p WHERE p.order_id = o.id
     ), '[]'::json),
     'subtotal', o.subtotal,
+    'serviceCharge', o.service_charge,
+    'serviceChargeEdited', o.service_charge_edited,
     'total', o.total,
     'createdAt', iso(o.created_at),
     'updatedAt', iso(o.updated_at),

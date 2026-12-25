@@ -32,8 +32,8 @@ def not_found(message: str) -> ApiError:
     return ApiError(404, message, "NOT_FOUND")
 
 
-def conflict(message: str, code: str = "CONFLICT") -> ApiError:
-    return ApiError(409, message, code)
+def conflict(message: str, code: str = "CONFLICT", fields: dict | None = None) -> ApiError:
+    return ApiError(409, message, code, fields)
 
 
 def unauthorized(message: str = "Your session has ended. Sign in again.", code: str = "UNAUTHORIZED") -> ApiError:

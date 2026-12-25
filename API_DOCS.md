@@ -76,11 +76,11 @@ Every non-2xx response has this body:
 | `401` | Missing, expired or revoked token (see [3](#3-authentication-and-tokens)) |
 | `403` | Account deactivated (sign-in only) |
 | `404` | Record not found |
-| `409` | Conflict with current state (order closed, username taken, already paid) |
+| `409` | Conflict with current state (order closed, username or menu item name taken, already paid) |
 | `429` | Too many sign-in attempts |
 | `500` | Server error. `message` is generic and safe to show |
 
-Codes you may want to branch on: `BAD_CREDENTIALS`, `ACCOUNT_DEACTIVATED`, `RATE_LIMITED`, `UNAUTHORIZED`, `REFRESH_REUSED`, `ORDER_CLOSED`, `ALREADY_PAID`, `EMPTY_ORDER`, `PAYMENT_SHORT`, `ITEM_UNAVAILABLE`, `USERNAME_TAKEN`, `SELF_DEACTIVATE`, `VALIDATION`, `NOT_FOUND`.
+Codes you may want to branch on: `BAD_CREDENTIALS`, `ACCOUNT_DEACTIVATED`, `RATE_LIMITED`, `UNAUTHORIZED`, `REFRESH_REUSED`, `ORDER_CLOSED`, `ALREADY_PAID`, `EMPTY_ORDER`, `PAYMENT_SHORT`, `ITEM_UNAVAILABLE`, `USERNAME_TAKEN`, `MENU_ITEM_EXISTS`, `SELF_DEACTIVATE`, `VALIDATION`, `NOT_FOUND`.
 
 ### Audit attribution
 
@@ -174,6 +174,13 @@ interface Settings {
   timezone: string;          // "Asia/Karachi" (read-only)
   dayStartHour: number;      // 0..8
   currency: "PKR";           // read-only
+  tableAreas: TableArea[];   // in display order, see 7
+}
+
+interface TableArea {
+  id: string;                // made by the frontend, stored as is
+  name: string;              // "Main Hall"
+  tables: string[];          // ["1", "2", "VIP 1"], in display order
 }
 
 interface MenuCategory { id: CategoryId; name: string; active: boolean }
@@ -219,8 +226,10 @@ interface Order {
   businessDate: string;      // YYYY-MM-DD, set at creation, never changes
   items: OrderItem[];        // oldest first
   payments: Payment[];       // 0 or 1
-  subtotal: number;
-  total: number;             // = subtotal
+  subtotal: number;          // items only
+  serviceCharge: number;     // whole rupees, >= 0
+  serviceChargeEdited: boolean;  // true once staff set it; false while it follows the subtotal
+  total: number;             // subtotal + serviceCharge
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -273,7 +282,7 @@ interface AuditEvent {
 }
 ```
 
-Report types (`Totals`, `RankedEntry`, `DashboardData` (with `popular.shisha`, see 12), `RangeReport`, `ClosingReport`, `PriceAdjustment`, `CustomerReport`, `HourBucket` (with `paidOrders`, see 12), `DaySeriesPoint`) are exactly as in the frontend's `src/lib/types.ts`.
+Report types (`Totals` (with `serviceCharges`, see 12), `RankedEntry`, `DashboardData` (with `popular.shisha`, see 12), `RangeReport`, `ClosingReport`, `PriceAdjustment`, `CustomerReport`, `HourBucket` (with `paidOrders`, see 12), `DaySeriesPoint`) are exactly as in the frontend's `src/lib/types.ts`.
 
 ---
 
@@ -362,11 +371,31 @@ Single role: any signed-in user can manage accounts.
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | GET | `/settings` | | `Settings` |
-| PATCH | `/settings` | `{ businessName?, dayStartHour? }` | `Settings` |
+| PATCH | `/settings` | `{ businessName?, dayStartHour?, tableAreas? }` | `Settings` |
 
 - `dayStartHour` must be 0–8, otherwise **422** `Business day must start between 00:00 and 08:00`.
 - `timezone` and `currency` are read-only. Sending a different value gives 422.
 - A new `dayStartHour` only affects orders created afterwards.
+
+### Table areas
+
+`tableAreas` groups the restaurant's tables: `[{ "id": "inside", "name": "Inside", "tables": ["1", "2"] }]`.
+
+- `PATCH` **replaces the whole list** and keeps the order of areas and tables as sent. Left out or `null`: no change.
+- Names are trimmed and inner spaces collapsed. `id` is stored as is.
+- An area may have no tables. Names are compared ignoring case, and every area can have a table `1`.
+- Rules, all **422** with `fields.tableAreas`:
+  - `Keep at least one area`
+  - `Every area needs a name`
+  - `An area name can be up to 40 characters`
+  - `There are two areas called "Inside"`
+  - `Every area needs its own id, up to 40 characters`
+  - `Every table needs a number or name`
+  - `Inside 5 is listed twice`
+  - `"Rooftop Terrace VIP 12" is too long. The area and table can be up to 20 characters together` (the limit of `tableNumber`)
+- Writes `settings.updated` with `"Main Hall: 14 tables, Inside: 12 tables, Outside: 6 tables"` as `prev` and `next`. When only table names or the order changed, those two read the same and `details` is `"Tables renamed or reordered"`.
+- Starting value: Main Hall (`main`, tables 1 to 14), Inside (`inside`, 1 to 12), Outside (`outside`, 1 to 6).
+- **Orders don't refer to this list.** Send the area with the table as `tableNumber: "Inside 5"`. It stays free text, is not checked against the areas, and doesn't change when an area is renamed or a table removed.
 
 ---
 
@@ -378,20 +407,40 @@ Single role: any signed-in user can manage accounts.
 | GET | `/menu/items` | | `MenuItem[]`: **all** items, including unavailable ones, by category then name |
 | POST | `/menu/items` | `{ categoryId, name, description?, basePrice, shishaTier?, section?, available, imageUrl? }` | **201** `MenuItem` |
 | PATCH | `/menu/items/:id` | any subset of the create fields | `MenuItem` |
+| DELETE | `/menu/items/:id` | | **204** |
 | GET | `/menu/shisha-tiers` | | `ShishaTier[]`: Normal first, then Premium |
 | PATCH | `/menu/shisha-tiers/:id` | `{ name?, price? }` | `ShishaTier` |
 
 - `basePrice` > 0 for food and drinks. `imageUrl` must be `http(s)://...`; send `null` to clear it.
-- Toggle availability with `{ "available": false }`. Items are never deleted: "removing" an item from the menu means marking it unavailable.
+- Toggle availability with `{ "available": false }`. To take an item off the menu for good, [delete it](#deleting-an-item).
 - A price change affects **new** order lines only.
+
+### Deleting an item
+
+`DELETE /menu/items/:id` works for food, drinks and shisha flavors. No body. Returns **204** with no content.
+
+- The item is gone from `GET /menu/items`. `PATCH`, `DELETE` and adding it to an order give **404** `Menu item not found`. A deleted flavor in `flavorIds` gives **422** `Choose at least one valid flavor`.
+- Orders that already have it, and reports, don't change (see below).
+- Writes `menu.deleted`. There is no undo, but the name can be used again for a new item.
+
+### No duplicate names
+
+`POST` and `PATCH /menu/items` refuse a name that is already used: **409**, code `MENU_ITEM_EXISTS`, with `fields.name`.
+
+- Names are compared trimmed, with inner spaces collapsed, ignoring case.
+- Food and drinks: unique within the category. Shisha flavors: unique within the type, so "Mint" can be both Normal and Premium.
+- Unavailable items count; deleted ones don't.
+- Messages use the existing item's name: `"Club Sandwich" is already on the menu`, `"Mint" is already a Normal flavor`.
+- The database enforces this, so two tills adding the same item at once get one **201** and one **409**.
+- When this was added (migration `0010_menu_delete_and_unique_names.sql`), items already sharing a name were numbered: the oldest kept its name and the others became `Fries (2)`, `Fries (3)`.
 
 ### Menu changes never rewrite orders
 
-Each order line keeps its own copy of the item as it was when the line was added: `name`, `basePrice`, `unitPrice`, `shishaTier` and the shisha `flavors` names. Totals and payments are stored on the order. So when an item is renamed, repriced or marked unavailable, or a shisha type's price changes:
+Each order line keeps its own copy of the item as it was when the line was added: `name`, `basePrice`, `unitPrice`, `shishaTier` and the shisha `flavors` names. Totals and payments are stored on the order. So when an item is renamed, repriced, marked unavailable or deleted, or a shisha type's price changes:
 
 - **Completed and paid orders don't change at all.** `GET /orders/:id` returns exactly what was billed, with the old names and old prices. Reports for past days keep the same totals.
 - **Cancelled orders** don't change either.
-- **Running orders** keep the price each line was added at. Staff can still change the quantity or price of those lines, even if the item is now unavailable.
+- **Running orders** keep the price each line was added at. Staff can still change the quantity or price of those lines, even if the item is now unavailable or deleted.
 - **New lines** use the current menu. An unavailable item can't be added (**422** `<name> is marked unavailable`). Adding an item whose price has changed makes a separate line at the new price instead of merging with the old one.
 
 When a bill is reprinted, use the order's own `items` (not the menu) for names and prices.
@@ -453,7 +502,7 @@ Every order mutation returns the **full updated `Order`**, so replace your cache
 | `status` | `running`, `completed`, `cancelled`, `all` | default `all` |
 | `from`, `to` | `YYYY-MM-DD` | inclusive, by `businessDate` |
 | `method` | `cash`, `online`, `all` | payment method |
-| `search` | text | order number (`2186` or `#2186`), customer name, or table (`15`, `table 15`, `t15`) |
+| `search` | text | order number (`2186` or `#2186`), customer name, or table (`15`, `table 15`, `t15`). A table with its area is found by `inside 5`, `table 5` and `t5` |
 | `limit`, `offset` | integers | optional paging; omit for all |
 
 Returns `Order[]`, newest first.
@@ -480,7 +529,7 @@ The frontend can keep a new order local and send `POST /orders` only together wi
 
 ### `PATCH /orders/:id`
 
-Set or change the customer and table of a **running** order, at any time.
+Set or change the customer, table and service charge of a **running** order, at any time.
 
 ```json
 { "tableNumber": "7" }
@@ -489,6 +538,8 @@ Set or change the customer and table of a **running** order, at any time.
 { "customerId": null }
 { "tableNumber": null }
 { "newCustomerName": "Ali", "tableNumber": null }
+{ "serviceCharge": 150 }
+{ "serviceCharge": null }
 ```
 
 Every field is optional, and a field left out keeps its current value. Returns **200** `Order`.
@@ -498,15 +549,34 @@ Every field is optional, and a field left out keeps its current value. Returns *
 | `customerId` | Link an existing customer. `null` removes the customer from the order. |
 | `newCustomerName` | Create a new customer (no duplicate check, the same as `POST /orders`) and link it. Takes precedence over `customerId`. Blank is the same as leaving it out. |
 | `tableNumber` | Set the table (trimmed). `null` or `""` removes it. |
+| `serviceCharge` | Set the [service charge](#service-charge). `0` removes it, `null` goes back to the usual charge. |
 
 - `customerName` is the customer's current name, the same as on create. Order search (`GET /orders?search=`) follows the new customer and table.
 - If nothing actually changed, returns **200** with the order and writes no audit event.
-- Otherwise writes one `order.updated` event (and `customer.created` when `newCustomerName` is used).
+- A customer or table change writes one `order.updated` event (and `customer.created` when `newCustomerName` is used). A new service charge amount writes one `order.service_charge_changed`.
 - Errors, checked in this order:
   - **404** `Order not found` (also for a discarded order)
   - **409** `Order #2186 is completed and can no longer change` (code `ORDER_CLOSED`)
+  - **422** `Service charge must be a whole number, 0 or more` (also for text such as `"150"`), or `Service charge can be up to 1,000,000`
   - **404** `Selected customer no longer exists` (unknown `customerId`)
-  - **422** `Enter a customer name or a table number`: the order would be left with neither. Nothing is changed and no customer is created.
+  - **422** `Enter a customer name or a table number`: the order would be left with neither. Only checked when a customer or table field is sent. Nothing is changed and no customer is created.
+
+### Service charge
+
+Every order gets a service charge based on its `subtotal` (items only), and `total` = `subtotal` + `serviceCharge`.
+
+| Subtotal | Usual charge |
+| --- | --- |
+| 0, or no items | 0 |
+| 1 to 4,999 | Rs 100 |
+| 5,000 to 9,999 | Rs 200 |
+| 10,000 and above | Rs 300 |
+
+- It is recalculated on every item change while `serviceChargeEdited` is `false`. These changes write no audit event.
+- `PATCH /orders/:id` with a number sets it and `serviceChargeEdited: true`. It then stays the same when items change, even if the number equals the usual charge.
+- `{ "serviceCharge": null }` goes back to the table above and sets `serviceChargeEdited: false`.
+- Checkout uses the `total` with the charge: `amountReceived` must cover it, and `payments[].amount` includes it.
+- Orders completed or cancelled before this was added have `serviceCharge: 0` and the total they were billed.
 
 ### `DELETE /orders/:id`
 
@@ -626,7 +696,7 @@ Read-only: there are no write endpoints, and the database rejects edits and dele
 
 | Type | `prev` / `next` / `details` |
 | --- | --- |
-| `order.created` | `details`: `"Hira Malik, Table 7"` |
+| `order.created` | `details`: `"Hira Malik, Table 7"`. "Table " is added only to a table that starts with a digit and has no spaces; `"Inside 5"` stays `"Hira Malik, Inside 5"` |
 | `item.added` | `next`: `"2 × Smash Beef Burger"` / `"1 × Premium shisha: Mint + Paan"` |
 | `item.quantity_changed` | `prev`/`next`: quantities; `details`: line name (`"Premium shisha: Mint + Paan"` for shisha) |
 | `item.price_changed` | `prev`/`next`: unit prices; `details`: line name |
@@ -635,12 +705,14 @@ Read-only: there are no write endpoints, and the database rejects edits and dele
 | `order.completed` | |
 | `order.cancelled` | `details`: reason |
 | `order.updated` | `prev`/`next`: customer and table before and after, in the `order.created` format: `"Hira Malik, Table 7"` → `"Table 9"`; `"None"` when there was neither |
+| `order.service_charge_changed` | `prev`/`next`: the amounts, `"200"` → `"0"`. Only for changes through `PATCH`, not automatic ones |
 | `order.discarded` | none (`entityId` is the order id, `entityLabel` `"#2186"`) |
 | `customer.created` | |
 | `customer.updated` | `prev`/`next`: `"name: ..."` |
 | `menu.created` | `next`: base price; for a flavor, its type: `"Premium flavor"` |
 | `menu.updated` | `prev`/`next`: `"basePrice: 1800"` → `"basePrice: 2000"` (`field: value`, comma-separated). For a shisha type: `entity: "shisha_tier"`, `entityId: "premium"`, `entityLabel: "Premium shisha"`, `"price: 2400"` → `"price: 2600"` |
-| `settings.updated` | `prev`/`next`: `"day starts 4:00"` → `"day starts 5:00"`, `"name: ..."` |
+| `menu.deleted` | none (`entity: "menu_item"`, `entityLabel`: the item name) |
+| `settings.updated` | `prev`/`next`: `"day starts 4:00"` → `"day starts 5:00"`, `"name: ..."`, [table areas](#table-areas) |
 | `auth.signed_in` | `details`: `"Remembered device"` when applicable |
 | `auth.signed_out`, `auth.password_changed`, `staff.password_reset` | |
 | `staff.created` | `next`: username |
@@ -687,6 +759,7 @@ All reports use **business dates** (the day starts at 04:00 Asia/Karachi by defa
   - `customers.frequent` is the top 12.
   - The range can't be longer than 10 years, and `from` must be on or before `to`.
 - **Closing:** `startsAt` and `endsAt` are the business-day bounds in UTC. `runningOrders` lists running orders with that business date.
+- **Service charges** are money collected, so `revenue`, `cash`, `online`, `series`, `hourly` and `averageOrderValue` include them. Item, flavor and category sales leave them out. `totals.serviceCharges` (also in `previous`) is their sum over completed, paid orders, so item sales + `serviceCharges` = `revenue`.
 - `averageOrderValue` is rounded to whole rupees. Flavor `sales` split a mixed shisha's line total evenly across its flavors.
 
 ---
@@ -715,8 +788,8 @@ Errors are the usual JSON (`422`, `401`), so check `res.ok` before reading the b
 
 | `:report` | Needs | Contents |
 | --- | --- | --- |
-| `summary` | `from`, `to` | KPIs compared with the previous period, daily sales chart and table, top food, drinks and shisha, customers, price adjustments (largest first). In the PDF each list shows its top 25; the Excel file has every row. |
-| `closing` | `businessDate` | One business day: day bounds, KPIs, running-orders warning and list, items, price adjustments |
+| `summary` | `from`, `to` | KPIs compared with the previous period, service charges, daily sales chart and table, top food, drinks and shisha, customers, price adjustments (largest first). In the PDF each list shows its top 25; the Excel file has every row. |
+| `closing` | `businessDate` | One business day: day bounds, KPIs with service charges, running-orders warning and list, items, price adjustments |
 | `daily-sales` | `from`, `to` | Revenue, orders, cash, online and cash share per day, with a chart |
 | `monthly-revenue` | `from`, `to` | The same, grouped by month |
 | `item-sales` | `from`, `to` | Cards for total sales, items sold, and one per category that sold anything (Food, Drinks and beverages, Shisha); then every item sold, with quantity, sales and share |
@@ -724,7 +797,7 @@ Errors are the usual JSON (`422`, `401`), so check `res.ok` before reading the b
 | `payments` | `from`, `to` | Cash and online per day |
 | `adjustments` | `from`, `to` | Lines sold at a price different from the menu, with the net |
 | `customers` | `from`, `to` | Every registered customer: visits in the period and all time, last visit, customer since |
-| `orders` | optional | Order history: opened and closed times, customer or table, status, payment method, items, total, cancellation reason; the title follows `status`. Without dates: every order matching the filters. |
+| `orders` | optional | Order history: opened and closed times, customer or table, status, payment method, items, service charge, total, cancellation reason; the title follows `status`. Without dates: every order matching the filters. |
 | `audit` | optional | Audit log with readable labels, who and when |
 
 A range report without dates returns `422 "Choose a date range"`; `closing` without a date returns `422 "Choose a business date"`.
@@ -732,7 +805,7 @@ A range report without dates returns `422 "Choose a date range"`; `closing` with
 Notes:
 
 - **Excel**: one sheet per section, numbers stored as numbers with currency formats, totals rows, native charts, filters and frozen headers on list sheets, set up to print on A4.
-- **PDF**: A4, landscape for wide tables. Cards in a row are all the same height (five cards share one row; otherwise rows of four). Every table cell uses the same 8 pt text and line height, so all columns of a row sit on one baseline. The table header repeats on every page. Long lists stop at 2,000 rows with a note; the Excel file always has every row.
+- **PDF**: A4, landscape for wide tables. Cards in a row are all the same height (five cards share one row, nine make three rows of three; otherwise rows of four). Every table cell uses the same 8 pt text and line height, so all columns of a row sit on one baseline. The table header repeats on every page. Long lists stop at 2,000 rows with a note; the Excel file always has every row.
 - Dates and times use the business time zone and business dates, the same as `/reports`.
 - The PDF uses the standard Helvetica font, so characters outside Western European scripts (for example Urdu names) print as `?`. Excel keeps them.
 - Files are built in memory on each request; nothing is stored or linked publicly. Example timings on 10,000 orders: summary PDF about 0.5 s, 5-day order history PDF about 3 s.
@@ -773,6 +846,11 @@ if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [fil
 | Menu sections | printed section inside `description` | `MenuItem.section` (food and drinks; `null` for flavors), accepted on create and update. Seeded items use the printed menu's 18 sections (migration 0007, request 4) | Read `section`; drop the description fallback |
 | Dashboard hourly | `revenue` by the hour the order was created | `revenue` by the hour it was **paid**; adds `paidOrders` | Show the "from N paid orders" line and the "by when it was paid" subtitle |
 | Dashboard shisha | `popular.flavors` / `popular.combos` | adds `popular.shisha`: every shisha by its flavors, single or mixed | Read `popular.shisha`; drop the `flavors` fallback |
+| Service charge | `total` = `subtotal` | `Order.serviceCharge`, `serviceChargeEdited`; `total` includes the charge; `PATCH /orders/:id` accepts `serviceCharge`; `Totals.serviceCharges` | Show it on the bill; take payment for `total` |
+| Table areas | none | `Settings.tableAreas`, saved with `PATCH /settings`; orders carry `"Inside 5"` | Read it instead of the built-in list |
+| Deleting menu items | mark unavailable only | `DELETE /menu/items/:id` (204) | Use it for **Delete** |
+| Duplicate menu items | allowed | **409** `MENU_ITEM_EXISTS` with `fields.name` | Show the message on the name field |
+| Audit types | | adds `order.service_charge_changed`, `menu.deleted` | Add labels for them |
 | Exports | CSV / XLSX built in the browser | `GET /exports/:report?format=pdf\|xlsx`: designed files from the server; `Content-Disposition` exposed via CORS | Download or share the returned file; remove CSV |
 
 ---
@@ -797,6 +875,7 @@ if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [fil
 | GET | `/menu/items` | yes | `MenuItem[]` |
 | POST | `/menu/items` | yes | 201 `MenuItem` |
 | PATCH | `/menu/items/:id` | yes | `MenuItem` |
+| DELETE | `/menu/items/:id` | yes | 204 |
 | GET | `/menu/shisha-tiers` | yes | `ShishaTier[]` |
 | PATCH | `/menu/shisha-tiers/:id` | yes | `ShishaTier` |
 | GET | `/customers` | yes | `Customer[]` |

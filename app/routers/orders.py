@@ -32,7 +32,7 @@ from ..schemas import (
     RemoveLineIn,
 )
 from ..sqljson import ORDER
-from ..text import clean, like_pattern
+from ..text import clean, like_pattern, table_label
 from .customers import customer_name, insert_customer
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -53,8 +53,8 @@ def _assert_running(o: asyncpg.Record) -> None:
 
 
 async def _finish(conn: asyncpg.Connection, order_id: str, audit: AuditBatch) -> str:
-    """Write the audit events, recalculate totals and return the order
-    document, all in one statement. The document sees every line change made
+    """Write the audit events, recalculate totals (and the service charge,
+    unless staff set it) and return the order document, all in one statement. The document sees every line change made
     by earlier statements of the transaction."""
     args: list = [order_id]
     audit_cte = audit.cte(args)
@@ -62,9 +62,13 @@ async def _finish(conn: asyncpg.Connection, order_id: str, audit: AuditBatch) ->
         f"""
         {"WITH " + audit_cte if audit_cte else ""}
         UPDATE orders o
-        SET subtotal = s.total, total = s.total, updated_at = now()
-        FROM (SELECT coalesce(sum(line_total), 0)::int AS total
-              FROM order_items WHERE order_id = $1 AND removed_at IS NULL) s
+        SET subtotal = s.subtotal,
+            service_charge = CASE WHEN o.service_charge_edited THEN o.service_charge ELSE s.usual END,
+            total = s.subtotal + CASE WHEN o.service_charge_edited THEN o.service_charge ELSE s.usual END,
+            updated_at = now()
+        FROM (SELECT x.subtotal, usual_service_charge(x.subtotal) AS usual
+              FROM (SELECT coalesce(sum(line_total), 0)::int AS subtotal
+                    FROM order_items WHERE order_id = $1 AND removed_at IS NULL) x) s
         WHERE o.id = $1
         RETURNING {ORDER}
         """,
@@ -98,8 +102,8 @@ async def _lock_line(conn: asyncpg.Connection, order_id: str, line_id: str) -> a
 
 
 def _who(customer_name: str | None, table: str | None) -> str:
-    """"Hira Malik, Table 7", "Table 7", "Hira Malik" or "" (the order.created details format)."""
-    return ", ".join(p for p in (customer_name, table and f"Table {table}") if p)
+    """"Hira Malik, Table 7", "Inside 5", "Hira Malik" or "" (the order.created details format)."""
+    return ", ".join(p for p in (customer_name, table and table_label(table)) if p)
 
 
 def _removed_event(audit: AuditBatch, order_id: str, row: asyncpg.Record, reason: str | None) -> None:
@@ -237,7 +241,7 @@ async def create_order(body: OrderCreateIn, request: Request, actor: CurrentActo
 
 _LOCK_FOR_MENU = """
 SELECT o.number, o.status, m.id AS item_id, m.name, m.category_id, m.base_price, m.available
-FROM orders o LEFT JOIN menu_items m ON m.id = $2
+FROM orders o LEFT JOIN menu_items m ON m.id = $2 AND m.deleted_at IS NULL
 WHERE o.id = $1 AND o.discarded_at IS NULL
 FOR UPDATE OF o
 """
@@ -248,7 +252,7 @@ SELECT o.number, o.status,
                     'id', m.id, 'name', m.name, 'available', m.available, 'category', m.category_id,
                     'tier', m.shisha_tier, 'tierName', t.name, 'tierPrice', t.price)), '[]'::jsonb)
         FROM menu_items m LEFT JOIN shisha_tiers t ON t.id = m.shisha_tier
-        WHERE m.id = ANY($2::text[])) AS flavors
+        WHERE m.id = ANY($2::text[]) AND m.deleted_at IS NULL) AS flavors
 FROM orders o
 WHERE o.id = $1 AND o.discarded_at IS NULL
 FOR UPDATE OF o
@@ -546,10 +550,27 @@ async def cancel(order_id: str, actor: CurrentActor, conn: Conn, body: CancelIn 
     return RawJSON(doc)
 
 
-# ---------------------------------------------------------------- customer / table
+# ---------------------------------------------------------------- customer / table / service charge
+
+SERVICE_CHARGE_RULE = "Service charge must be a whole number, 0 or more"
+MAX_SERVICE_CHARGE = 1_000_000
 
 
-@router.patch("/{order_id}", summary="Set or change the customer and table of a running order")
+def _service_charge(value) -> int | None:
+    """The amount sent, or None for the usual charge."""
+    if value is None:
+        return None
+    whole = not isinstance(value, bool) and (isinstance(value, int) or (isinstance(value, float) and value.is_integer()))
+    if not whole or value < 0:
+        raise bad_request(SERVICE_CHARGE_RULE, fields={"serviceCharge": SERVICE_CHARGE_RULE})
+    if value > MAX_SERVICE_CHARGE:
+        msg = f"Service charge can be up to {MAX_SERVICE_CHARGE:,}"
+        raise bad_request(msg, fields={"serviceCharge": msg})
+    return int(value)
+
+
+
+@router.patch("/{order_id}", summary="Change the customer, table or service charge of a running order")
 async def update_order(order_id: str, body: OrderUpdateIn, actor: CurrentActor, conn: Conn):
     sent = body.model_fields_set
     new_name = clean(body.newCustomerName) or None
@@ -557,7 +578,8 @@ async def update_order(order_id: str, body: OrderUpdateIn, actor: CurrentActor, 
         o = _assert_found(
             await conn.fetchrow(
                 """
-                SELECT number, status, customer_id, customer_name, table_number
+                SELECT number, status, customer_id, customer_name, table_number, service_charge,
+                       service_charge_edited, usual_service_charge(subtotal) AS usual_charge
                 FROM orders WHERE id = $1 AND discarded_at IS NULL
                 FOR UPDATE
                 """,
@@ -565,6 +587,11 @@ async def update_order(order_id: str, body: OrderUpdateIn, actor: CurrentActor, 
             )
         )
         _assert_running(o)
+
+        charge, edited = o["service_charge"], o["service_charge_edited"]
+        if "serviceCharge" in sent:
+            amount = _service_charge(body.serviceCharge)
+            charge, edited = (o["usual_charge"], False) if amount is None else (amount, True)
 
         customer_id, name = o["customer_id"], o["customer_name"]
         if new_name:
@@ -579,28 +606,35 @@ async def update_order(order_id: str, body: OrderUpdateIn, actor: CurrentActor, 
                 customer_id = name = None
         table = (clean(body.tableNumber) or None) if "tableNumber" in sent else o["table_number"]
 
-        if not (customer_id or new_name) and not table:
+        if sent & {"customerId", "newCustomerName", "tableNumber"} and not (customer_id or new_name) and not table:
             raise bad_request("Enter a customer name or a table number")
-        if not new_name and customer_id == o["customer_id"] and table == o["table_number"]:
+        who_changed = bool(new_name) or customer_id != o["customer_id"] or table != o["table_number"]
+        if not who_changed and (charge, edited) == (o["service_charge"], o["service_charge_edited"]):
             return RawJSON(await _doc(conn, order_id))
 
         audit = AuditBatch.of(actor)
         if new_name:
             row = await insert_customer(conn, audit, name)
             customer_id, name = row["id"], row["name"]
-        audit.order(
-            "order.updated",
-            order_id,
-            o["number"],
-            prev=_who(o["customer_name"], o["table_number"]) or "None",
-            next=_who(name, table) or "None",
-        )
-        args: list = [order_id, customer_id, name, table]
+        if who_changed:
+            audit.order(
+                "order.updated",
+                order_id,
+                o["number"],
+                prev=_who(o["customer_name"], o["table_number"]) or "None",
+                next=_who(name, table) or "None",
+            )
+        if charge != o["service_charge"]:
+            audit.order(
+                "order.service_charge_changed", order_id, o["number"], prev=str(o["service_charge"]), next=str(charge)
+            )
+        args: list = [order_id, customer_id, name, table, charge, edited]
         audit_cte = audit.cte(args)
         doc = await conn.fetchval(
             f"""
-            WITH {audit_cte}
+            {"WITH " + audit_cte if audit_cte else ""}
             UPDATE orders o SET customer_id = $2::text, customer_name = $3::text, table_number = $4::text,
+                   service_charge = $5::int, service_charge_edited = $6::bool, total = o.subtotal + $5::int,
                    updated_at = now()
             WHERE o.id = $1
             RETURNING {ORDER}

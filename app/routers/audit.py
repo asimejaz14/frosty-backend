@@ -13,8 +13,9 @@ router = APIRouter(prefix="/audit", tags=["audit"])
 EVENT_TYPES = {
     "order.created", "item.added", "item.quantity_changed", "item.price_changed", "item.removed",
     "payment.recorded", "order.completed", "order.cancelled", "order.updated", "order.discarded",
+    "order.service_charge_changed",
     "customer.created", "customer.updated",
-    "menu.created", "menu.updated", "settings.updated", "auth.signed_in", "auth.signed_out",
+    "menu.created", "menu.updated", "menu.deleted", "settings.updated", "auth.signed_in", "auth.signed_out",
     "auth.password_changed", "staff.created", "staff.updated", "staff.password_reset",
 }  # fmt: skip
 

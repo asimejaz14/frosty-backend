@@ -1,8 +1,11 @@
-from fastapi import APIRouter
+from contextlib import asynccontextmanager
+
+import asyncpg
+from fastapi import APIRouter, Response
 
 from ..audit import AuditBatch
 from ..deps import Conn, CurrentActor
-from ..errors import bad_request, not_found
+from ..errors import bad_request, conflict, not_found
 from ..ids import new_id
 from ..responses import RawJSON
 from ..schemas import MenuItemCreateIn, MenuItemUpdateIn, ShishaTierUpdateIn
@@ -49,6 +52,33 @@ def _section(raw: str | None) -> str | None:
         msg = f"Section can be up to {SECTION_MAX} characters"
         raise bad_request(msg, fields={"section": msg})
     return section
+
+
+@asynccontextmanager
+async def _unique_name(conn: asyncpg.Connection):
+    """A transaction that turns a clash on the menu_items_unique_name index into
+    a 409. The index is the check, so two tills saving at once can't both win.
+    The body puts the saved item's (category, type, name) in the yielded dict."""
+    item: dict = {}
+    try:
+        async with conn.transaction():
+            yield item
+    except asyncpg.UniqueViolationError as exc:
+        if exc.constraint_name != "menu_items_unique_name":
+            raise
+        used = await conn.fetchrow(
+            """
+            SELECT m.name, t.name AS tier FROM menu_items m LEFT JOIN shisha_tiers t ON t.id = m.shisha_tier
+            WHERE m.category_id = $1 AND m.shisha_tier IS NOT DISTINCT FROM $2::text
+              AND menu_name_key(m.name) = menu_name_key($3) AND m.deleted_at IS NULL
+            """,
+            item["category"],
+            item["tier"],
+            item["name"],
+        )
+        name, tier = (used["name"], used["tier"]) if used else (item["name"], None)
+        msg = f'"{name}" is already a {tier} flavor' if tier else f'"{name}" is already on the menu'
+        raise conflict(msg, "MENU_ITEM_EXISTS", fields={"name": msg}) from None
 
 
 def _text(v) -> str:
@@ -119,6 +149,7 @@ async def list_items(_: CurrentActor, conn: Conn):
             f"""
             SELECT {array(MENU_ITEM + ' ORDER BY c.position, m.name')}
             FROM menu_items m JOIN menu_categories c ON c.id = m.category_id
+            WHERE m.deleted_at IS NULL
             """
         )
     )
@@ -136,7 +167,8 @@ async def create_item(body: MenuItemCreateIn, actor: CurrentActor, conn: Conn):
         _check_price(body.basePrice if body.basePrice is not None else 0)
         section = _section(body.section)
     item_id = new_id("itm")
-    async with conn.transaction():
+    async with _unique_name(conn) as item:
+        item.update(category=body.categoryId, tier=tier, name=name)
         row = await conn.fetchrow(
             f"""
             INSERT INTO menu_items AS m (id, category_id, name, description, base_price, available, image_url,
@@ -182,10 +214,11 @@ async def update_item(item_id: str, body: MenuItemUpdateIn, actor: CurrentActor,
         if required in patch and patch[required] is None:
             raise bad_request(f"{required} cannot be empty")
 
-    async with conn.transaction():
+    async with _unique_name(conn) as item:
         cur = await conn.fetchrow(
             """SELECT m.*, t.price AS tier_price FROM menu_items m
-               LEFT JOIN shisha_tiers t ON t.id = m.shisha_tier WHERE m.id = $1 FOR UPDATE OF m""",
+               LEFT JOIN shisha_tiers t ON t.id = m.shisha_tier
+               WHERE m.id = $1 AND m.deleted_at IS NULL FOR UPDATE OF m""",
             item_id,
         )
         if cur is None:
@@ -212,6 +245,11 @@ async def update_item(item_id: str, body: MenuItemUpdateIn, actor: CurrentActor,
                 _check_price(patch["basePrice"])
         changed = {k: v for k, v in patch.items() if cur[_COLUMNS[k]] != v}
         if changed:
+            item.update(
+                category=patch.get("categoryId", cur["category_id"]),
+                tier=patch.get("shishaTier", cur["shisha_tier"]),
+                name=patch.get("name", cur["name"]),
+            )
             sets = ", ".join(f"{_COLUMNS[k]} = ${i}" for i, k in enumerate(changed, start=2))
             doc = await conn.fetchval(
                 f"UPDATE menu_items m SET {sets}, updated_at = now() WHERE id = $1 RETURNING {MENU_ITEM}",
@@ -231,3 +269,20 @@ async def update_item(item_id: str, body: MenuItemUpdateIn, actor: CurrentActor,
         else:
             doc = await conn.fetchval(f"SELECT {MENU_ITEM} FROM menu_items m WHERE m.id = $1", item_id)
     return RawJSON(doc)
+
+
+@router.delete("/items/{item_id}", status_code=204, summary="Delete a menu item (orders that have it don't change)")
+async def delete_item(item_id: str, actor: CurrentActor, conn: Conn):
+    async with conn.transaction():
+        # Soft delete: past order lines still refer to the row.
+        name = await conn.fetchval(
+            """UPDATE menu_items SET deleted_at = now(), updated_at = now()
+               WHERE id = $1 AND deleted_at IS NULL RETURNING name""",
+            item_id,
+        )
+        if name is None:
+            raise not_found("Menu item not found")
+        audit = AuditBatch.of(actor)
+        audit.add("menu.deleted", "menu_item", item_id, name)
+        await audit.flush(conn)
+    return Response(status_code=204)

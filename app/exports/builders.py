@@ -14,6 +14,7 @@ from ..routers.audit import audit_where
 from ..routers.orders import orders_where
 from ..routers.reports import _CLOSING_SQL, _RANGE_SQL
 from ..sqljson import ORDER
+from ..text import table_label
 from . import theme as t
 from .model import Chart, Column, Facts, Kpi, Notice, Report, Sheet, Table
 
@@ -209,6 +210,7 @@ def _revenue_kpis(tot: dict, prev: dict | None, visits: int | None = None, prev_
         k("Completed", "completed"),
         k("Cancelled", "cancelled", invert=True),
         k("Average order", "averageOrderValue", "money"),
+        Kpi("Service charges", tot["serviceCharges"], "money", "Included in revenue"),
         Kpi("Cash", tot["cash"], "money", cash_note),
         Kpi("Online", tot["online"], "money"),
     ]
@@ -483,7 +485,7 @@ async def customers(ctx: Ctx, start: date, end: date) -> Report:
 
 
 def _order_label(o: dict) -> str:
-    parts = [o.get("customerName"), f"Table {o['tableNumber']}" if o.get("tableNumber") else None]
+    parts = [o.get("customerName"), table_label(o["tableNumber"]) if o.get("tableNumber") else None]
     return ", ".join(p for p in parts if p) or "Walk-in"
 
 
@@ -511,7 +513,7 @@ async def orders(
         rows.append([
             f"#{o['number']}", date.fromisoformat(o["businessDate"]), ctx.local(o["createdAt"]), _order_label(o),
             o["status"], (pay["method"].capitalize() if pay else None),
-            "; ".join(_line(ctx, i) for i in o["items"]), o["total"],
+            "; ".join(_line(ctx, i) for i in o["items"]), o["serviceCharge"], o["total"],
             ctx.local(o["completedAt"] or o["cancelledAt"]), o["cancellationReason"],
         ])  # fmt: skip
     completed = [o for o in docs if o["status"] == "completed"]  # type: ignore[union-attr]
@@ -530,14 +532,16 @@ async def orders(
             Column("Customer or table", "text", 20),
             Column("Status", "status", 14),
             Column("Paid by", "text", 9),
-            Column("Items", "text", 44),
+            Column("Items", "text", 40),
+            Column("Service charge (PKR)", "money", 13),
             Column("Total (PKR)", "money", 13),
             Column("Closed", "datetime", 18),
             Column("Cancellation reason", "text", 20),
         ],
         rows,
         subtitle=_order_filters(status, method, search),
-        totals=["Total", None, None, None, None, None, None, sum(o["total"] for o in docs), None, None] if rows else None,  # type: ignore[union-attr]
+        totals=["Total", None, None, None, None, None, None, sum(o["serviceCharge"] for o in docs),
+                sum(o["total"] for o in docs), None, None] if rows else None,  # type: ignore[union-attr]
         empty="No orders match these filters.",
         pdf_limit=PDF_ROW_LIMIT,
     )
@@ -562,8 +566,10 @@ EVENT_LABELS = {
     "order.created": "Order created", "item.added": "Item added", "item.quantity_changed": "Quantity changed",
     "item.removed": "Item removed", "item.price_changed": "Price changed", "payment.recorded": "Payment recorded",
     "order.completed": "Order completed", "order.cancelled": "Order cancelled", "order.updated": "Customer or table changed",
-    "order.discarded": "Empty order discarded", "customer.created": "Customer created", "customer.updated": "Customer updated",
-    "menu.created": "Menu item created", "menu.updated": "Menu updated", "settings.updated": "Settings updated",
+    "order.discarded": "Empty order discarded",
+    "order.service_charge_changed": "Service charge changed", "customer.created": "Customer created", "customer.updated": "Customer updated",
+    "menu.created": "Menu item created", "menu.updated": "Menu updated",
+    "menu.deleted": "Menu item deleted", "settings.updated": "Settings updated",
     "auth.signed_in": "Signed in", "auth.signed_out": "Signed out", "auth.password_changed": "Password changed",
     "staff.created": "Staff account added", "staff.updated": "Staff account updated", "staff.password_reset": "Password reset",
 }  # fmt: skip

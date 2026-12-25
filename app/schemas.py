@@ -4,7 +4,7 @@ Business validation with staff-facing messages (lengths, ranges, uniqueness)
 lives in the routers; these models only guarantee types.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
@@ -56,11 +56,19 @@ class ResetPasswordIn(In):
 # ---------------------------------------------------------------- settings
 
 
+class TableAreaIn(In):
+    # Lengths and uniqueness are checked in the router.
+    id: str
+    name: str
+    tables: list[str]
+
+
 class SettingsUpdateIn(In):
     businessName: str | None = Field(default=None, max_length=120)
     dayStartHour: int | None = None
     timezone: str | None = None
     currency: str | None = None
+    tableAreas: list[TableAreaIn] | None = None  # replaces the whole list
 
 
 # ---------------------------------------------------------------- menu
@@ -130,6 +138,8 @@ class OrderUpdateIn(In):
     customerId: str | None = Field(default=None, max_length=64)
     newCustomerName: str | None = Field(default=None, max_length=120)
     tableNumber: str | None = Field(default=None, max_length=20)
+    # An amount, or null for the usual charge; checked in the router.
+    serviceCharge: Any = None
 
 
 class AddMenuItemIn(In):

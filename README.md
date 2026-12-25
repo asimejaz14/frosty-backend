@@ -113,6 +113,8 @@ Other choices worth knowing:
 
 - Unavailable **shisha flavors** are rejected too (`"Kiwi is marked unavailable"`), same as food and drinks.
 - Adding a food or drink line with an explicit `unitPrice` different from the menu price also writes `item.price_changed`, as shisha lines do.
+- The usual service charge (Rs 100 / 200 / 300 by subtotal) is defined in one place, the SQL function `usual_service_charge` (migration 0008). To change the amounts, replace that function in a new migration; running orders pick it up at their next item change.
+- Deleted menu items are soft-deleted (`deleted_at`), never returned. A unique index on category, shisha type and name (ignoring case and extra spaces) stops duplicates. Migration 0010 numbers names that are already duplicated (`Fries (2)`) so the index can be created.
 - Lines only consolidate when `notes` match as well (the frontend doesn't send notes yet).
 - Shisha line names are not prefixed; audit text and price adjustments use `Shisha: Mint + Paan`, as the mock does.
 

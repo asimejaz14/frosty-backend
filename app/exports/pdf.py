@@ -237,8 +237,8 @@ class _Builder:
         self.story += [Spacer(1, 10), rule, Spacer(1, 14)]
 
     def kpis(self, kpis: list[Kpi]):
-        # Five tiles sit in one row (or rows of five); otherwise rows of four.
-        per_row = 5 if len(kpis) % 5 == 0 and len(kpis) % 4 else 4
+        # Five tiles sit in one row (or rows of five), nine in three rows of three; otherwise rows of four.
+        per_row = 3 if len(kpis) == 9 else 5 if len(kpis) % 5 == 0 and len(kpis) % 4 else 4
         gap = 6
         tile_w = (self.width - gap * (per_row - 1)) / per_row
         inner = tile_w - 9 - 6  # left and right padding
